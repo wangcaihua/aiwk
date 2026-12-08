@@ -100,6 +100,112 @@ def _archive_file_dedup(src_file: Path, bucket_dir: Path, bucket: str) -> str:
     return f"../attachments/{bucket}/{dest_name}"
 
 
+def trim_whiteboard_whitespace(
+    img_path: Path,
+    *,
+    padding: int = 24,
+    bg_tolerance: int = 6,
+) -> dict[str, Any]:
+    """Deterministically and idempotently crop excessive blank canvas margins on whiteboard images."""
+    try:
+        from PIL import Image, ImageChops, ImageOps
+    except ImportError:
+        print(
+            "Warning: Pillow (PIL) is not installed; skipping whiteboard whitespace trim.",
+            file=sys.stderr,
+        )
+        return {"trimmed": False}
+
+    img_path = Path(img_path)
+    try:
+        with Image.open(img_path) as im:
+            im.load()
+            orig_format = (im.format or "").upper()
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = Image.alpha_composite(white_bg, rgba).convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+    except (OSError, ValueError) as exc:
+        print(
+            f"Warning: unable to read image for whiteboard trim ({img_path}): {exc}",
+            file=sys.stderr,
+        )
+        return {"trimmed": False}
+
+    w, h = rgb.size
+    if w <= 0 or h <= 0:
+        return {"trimmed": False, "old_size": [w, h], "new_size": [w, h]}
+
+    corners: list[tuple[int, int, int]] = [
+        rgb.getpixel((0, 0)),
+        rgb.getpixel((w - 1, 0)),
+        rgb.getpixel((0, h - 1)),
+        rgb.getpixel((w - 1, h - 1)),
+    ]
+    bg_color: tuple[int, int, int] = (255, 255, 255)
+    best_cluster: list[tuple[int, int, int]] = []
+    for c in corners:
+        cluster = [
+            other
+            for other in corners
+            if max(abs(c[0] - other[0]), abs(c[1] - other[1]), abs(c[2] - other[2])) <= bg_tolerance
+        ]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+
+    if len(best_cluster) >= 3:
+        counts: dict[tuple[int, int, int], int] = {}
+        for px in best_cluster:
+            counts[px] = counts.get(px, 0) + 1
+        top_color, top_count = max(counts.items(), key=lambda kv: kv[1])
+        if top_count >= 2:
+            bg_color = top_color
+        else:
+            def _median_ch(ch: int) -> int:
+                vals = sorted(px[ch] for px in best_cluster)
+                mid = len(vals) // 2
+                return vals[mid] if len(vals) % 2 == 1 else (vals[mid - 1] + vals[mid] + 1) // 2
+
+            bg_color = (_median_ch(0), _median_ch(1), _median_ch(2))
+
+    bg_img = Image.new("RGB", rgb.size, bg_color)
+    r, g, b = ImageChops.difference(rgb, bg_img).split()
+    max_diff = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    mask = max_diff.point(lambda v: 255 if v > bg_tolerance else 0)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return {"trimmed": False, "old_size": [w, h], "new_size": [w, h]}
+
+    padded = ImageOps.expand(rgb.crop(bbox), border=padding, fill=bg_color)
+    should_save = (
+        padded.width * padded.height < int(w * h * 0.92)
+        or (w - padded.width > 16)
+        or (h - padded.height > 16)
+    )
+    if not should_save:
+        return {"trimmed": False, "old_size": [w, h], "new_size": [w, h]}
+
+    ext = img_path.suffix.lower()
+    if ext in (".jpg", ".jpeg") or (not ext and orig_format == "JPEG"):
+        padded.save(img_path, format="JPEG", quality=92, optimize=True)
+    elif ext == ".png" or (not ext and orig_format == "PNG"):
+        padded.save(img_path, format="PNG", optimize=True)
+    elif ext == ".webp" or (not ext and orig_format == "WEBP"):
+        padded.save(img_path, format="WEBP", quality=92)
+    else:
+        padded.save(img_path)
+
+    return {
+        "trimmed": True,
+        "old_size": [w, h],
+        "new_size": [padded.width, padded.height],
+        "bbox": list(bbox),
+        "bg_color": list(bg_color),
+    }
+
+
 def _download_media_item(
     token: str,
     media_type: str,
@@ -131,6 +237,8 @@ def _download_media_item(
         if not candidates:
             raise RuntimeError(f"Downloaded file not found for token {token}")
         saved = candidates[0]
+    if media_type == "whiteboard":
+        trim_whiteboard_whitespace(saved)
     rel_path = _archive_file_dedup(saved, bucket_dir, bucket)
     return token, rel_path
 
@@ -934,17 +1042,181 @@ def import_feishu_doc(
     }
 
 
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\n]+)\)")
+_SHA8_STEM_RE = re.compile(r"^(.*)-([0-9a-f]{8})$")
+
+
+def _extract_md_link_path(raw_target: str) -> str:
+    cleaned = raw_target.strip()
+    if cleaned.startswith("<") and ">" in cleaned:
+        cleaned = cleaned[1 : cleaned.index(">")].strip()
+    else:
+        cleaned = cleaned.split()[0] if cleaned else ""
+    cleaned = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+    return cleaned
+
+
+def trim_vault_whiteboards(vault_root: Path, *, padding: int = 24) -> dict[str, Any]:
+    """Discover and batch-trim all whiteboard images in an AIWiki Vault, updating SHA-8 filenames & Markdown links."""
+    vault_path = Path(vault_root).expanduser().resolve()
+    docs_dir = vault_path / "docs"
+    attachments_dir = docs_dir / "attachments"
+
+    if not attachments_dir.is_dir():
+        return {
+            "vault_root": str(vault_path),
+            "discovered_count": 0,
+            "trimmed_count": 0,
+            "skipped_count": 0,
+            "updated_markdown_files": [],
+            "trimmed": [],
+            "skipped": [],
+        }
+
+    md_files = sorted(
+        p
+        for p in docs_dir.rglob("*.md")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(docs_dir).parts)
+    )
+
+    candidate_set: set[Path] = set()
+    for p in attachments_dir.rglob("*"):
+        if p.is_file() and p.name.lower().startswith("whiteboard-"):
+            candidate_set.add(p.resolve())
+
+    att_root_resolved = attachments_dir.resolve()
+    for md_path in md_files:
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for match in _MD_IMAGE_RE.finditer(text):
+            alt_text, raw_target = match.group(1), match.group(2)
+            if "白板" not in alt_text and "whiteboard" not in alt_text.lower():
+                continue
+            link_path = _extract_md_link_path(raw_target)
+            if not link_path or link_path.startswith(("http://", "https://", "data:")):
+                continue
+            decoded = urllib.parse.unquote(link_path)
+            resolved = (md_path.parent / decoded).resolve()
+            if resolved.is_file() and resolved.is_relative_to(att_root_resolved):
+                candidate_set.add(resolved)
+
+    candidates = sorted(candidate_set)
+    trimmed_items: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, Any]] = []
+    replacements: list[tuple[re.Pattern[str], str]] = []
+
+    for img_path in candidates:
+        old_rel_vault = img_path.relative_to(vault_path).as_posix()
+        old_rel_att = img_path.relative_to(att_root_resolved).as_posix()
+        res = trim_whiteboard_whitespace(img_path, padding=padding)
+        if not res.get("trimmed"):
+            skipped_items.append(
+                {
+                    "path": old_rel_vault,
+                    "old_size": res.get("old_size"),
+                    "new_size": res.get("new_size"),
+                }
+            )
+            continue
+
+        new_path = img_path
+        stem_match = _SHA8_STEM_RE.match(img_path.stem)
+        if stem_match:
+            stem_base = stem_match.group(1)
+            new_sha8 = _sha256_bytes(img_path.read_bytes())[:8]
+            target_path = img_path.with_name(f"{stem_base}-{new_sha8}{img_path.suffix}")
+            if target_path != img_path:
+                img_path.replace(target_path)
+                new_path = target_path
+
+                new_rel_att = new_path.relative_to(att_root_resolved).as_posix()
+                old_token = f"attachments/{old_rel_att}"
+                new_token = f"attachments/{new_rel_att}"
+                replacements.append(
+                    (re.compile(re.escape(old_token) + r"(?![A-Za-z0-9._-])"), new_token)
+                )
+                quoted_old = f"attachments/{urllib.parse.quote(old_rel_att, safe='/')}"
+                quoted_new = f"attachments/{urllib.parse.quote(new_rel_att, safe='/')}"
+                if quoted_old != old_token:
+                    replacements.append(
+                        (re.compile(re.escape(quoted_old) + r"(?![A-Za-z0-9._%-])"), quoted_new)
+                    )
+
+        trimmed_items.append(
+            {
+                "old_path": old_rel_vault,
+                "new_path": new_path.relative_to(vault_path).as_posix(),
+                "renamed": new_path != img_path,
+                "old_size": res.get("old_size"),
+                "new_size": res.get("new_size"),
+            }
+        )
+
+    updated_md_files: list[str] = []
+    if replacements:
+        for md_path in md_files:
+            try:
+                orig_text = md_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            updated_text = orig_text
+            for pat, repl in replacements:
+                updated_text = pat.sub(repl, updated_text)
+            if updated_text != orig_text:
+                md_path.write_text(updated_text, encoding="utf-8")
+                updated_md_files.append(md_path.relative_to(vault_path).as_posix())
+
+    return {
+        "vault_root": str(vault_path),
+        "discovered_count": len(candidates),
+        "trimmed_count": len(trimmed_items),
+        "skipped_count": len(skipped_items),
+        "updated_markdown_files": updated_md_files,
+        "trimmed": trimmed_items,
+        "skipped": skipped_items,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch a Feishu doc, concurrently archive media, and emit compliant Markdown."
     )
-    parser.add_argument("doc", help="Feishu doc URL or token")
+    parser.add_argument("doc", nargs="?", default=None, help="Feishu doc URL or token")
     parser.add_argument("--vault", type=Path, default=None, help="Target AIWiki vault root")
     parser.add_argument("--slug", default=None, help="Target slug (defaults to feishu-<title-slug>)")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output dir for prepared.md")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent media download workers")
+    parser.add_argument(
+        "--trim-whiteboards",
+        action="store_true",
+        help="Batch auto-crop excessive whitespace on all whiteboard images in --vault",
+    )
+    parser.add_argument(
+        "--padding",
+        type=int,
+        default=24,
+        help="Uniform margin in pixels around trimmed whiteboard diagrams (default: 24)",
+    )
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
     args = parser.parse_args(argv)
+
+    if args.trim_whiteboards:
+        if args.vault is None:
+            parser.error("--vault is required when --trim-whiteboards is passed")
+        res = trim_vault_whiteboards(args.vault, padding=args.padding)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Trimmed {res['trimmed_count']}/{res['discovered_count']} whiteboard images "
+                f"(updated {len(res['updated_markdown_files'])} markdown files)"
+            )
+        return 0
+
+    if not args.doc:
+        parser.error("the following arguments are required: doc (unless --trim-whiteboards is passed)")
 
     res = import_feishu_doc(
         args.doc,

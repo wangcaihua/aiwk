@@ -17,7 +17,7 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) u
 
 ## Bundled Assets
 
-- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, and emits compliant `prepared.md` in one shot)
+- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, automatically crops excessive blank canvas whitespace on Feishu `<whiteboard>` preview images down to a tight 24px uniform margin, supports `--trim-whiteboards --vault <vault_root> --json` for batch-trimming existing Vault whiteboards, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, and emits compliant `prepared.md` in one shot)
 - Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
@@ -31,12 +31,18 @@ Always consult `references/markdown-spec.md` before writing if you are unsure ab
 
 ## Fast-Path Workflow (Recommended, 1-Command Conversion)
 
-Run the bundled deterministic script to fetch the Feishu doc, concurrently download & SHA-256 deduplicate all images/whiteboards, and emit a `markdown-spec.md`-compliant `prepared.md`:
+Run the bundled deterministic script to fetch the Feishu doc, concurrently download, auto-crop `<whiteboard>` preview whitespace (Feishu exports whiteboard previews onto huge ~2000x2000 white canvases with 60–70% empty space; `import_feishu.py` trims them deterministically to tight content + 24px margin while preserving subtle light-gray outer card borders), SHA-256 deduplicate all media, and emit a `markdown-spec.md`-compliant `prepared.md`:
 
 ```bash
 python scripts/import_feishu.py <feishu-url-or-token> \
   --vault <vault_root> \
   --json
+```
+
+To batch-crop excessive whitespace on existing whiteboard images already archived in a Vault (updating `-[0-9a-f]{8}` SHA-256 filenames and relative Markdown links in place):
+
+```bash
+python scripts/import_feishu.py --trim-whiteboards --vault <vault_root> --json
 ```
 
 Then optionally search existing `wiki/` pages to add relevant cross-links, write to the Vault, and validate:
@@ -94,6 +100,11 @@ Retrieve the Feishu document by URL or token (`doc_token` / `wiki_token`):
 ### Step 2: Localize All Media Assets
 
 For every embedded image or exported whiteboard preview, download it locally and archive it into a dedicated attachment bucket with SHA-256 deduplication:
+
+- **Whiteboard auto-crop requirement**: Feishu whiteboard preview images (`<whiteboard>`) carry huge blank canvas margins (often ~2000x2000 canvases with 60–70% empty white space) and **MUST** be auto-cropped down to their tight diagram bounding box + 24px uniform padding before or immediately after archiving. When not using `import_feishu.py`'s automatic single-doc pipeline, run the idempotent batch trimmer across the Vault so whiteboard files and their SHA-256 filenames / Markdown references stay clean:
+  ```bash
+  python scripts/import_feishu.py --trim-whiteboards --vault <vault_root> --json
+  ```
 
 ```bash
 aiwiki media put <local-image-path> --bucket feishu-<token> --json

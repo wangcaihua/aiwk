@@ -275,3 +275,155 @@ def test_local_media_cache_hit_skips_lark_cli_media_download(
     res2 = mod.import_feishu_doc("doxcnCache77", vault_root=vault)
     assert media_download_calls == []
     assert res2["downloaded_images"] == res1["downloaded_images"]
+
+
+def test_trim_whiteboard_whitespace_crops_light_gray_card_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image, ImageDraw
+
+    mod = _load_module()
+    img_path = tmp_path / "whiteboard-card.jpg"
+
+    canvas = Image.new("RGB", (1600, 1600), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    card_x0, card_y0 = 160, 80
+    card_w, card_h = 640, 352
+    card_x1 = card_x0 + card_w - 1
+    card_y1 = card_y0 + card_h - 1
+
+    # Subtle Feishu outer card fill (#F5F6F7) and border (#D8DCE2), plus inner diagram box
+    draw.rectangle([card_x0, card_y0, card_x1, card_y1], fill=(245, 246, 247), outline=(216, 220, 226), width=2)
+    draw.rectangle([card_x0 + 48, card_y0 + 48, card_x0 + 240, card_y0 + 140], fill=(30, 110, 220))
+    canvas.save(img_path, format="JPEG", quality=95)
+
+    res1 = mod.trim_whiteboard_whitespace(img_path, padding=24, bg_tolerance=6)
+    assert res1["trimmed"] is True
+    assert res1["old_size"] == [1600, 1600]
+    assert res1["new_size"] == [card_w + 48, card_h + 48]
+
+    with Image.open(img_path) as trimmed_im:
+        rgb = trimmed_im.convert("RGB")
+        assert rgb.size == (card_w + 48, card_h + 48)
+        # Outer 24px margin remains clean white
+        corner_px = rgb.getpixel((0, 0))
+        assert min(corner_px) >= 250
+        # Subtle light-gray card border & fill at (24, 24) / (28, 28) are preserved, not clipped
+        border_px = rgb.getpixel((24, 24))
+        fill_px = rgb.getpixel((28, 28))
+        assert max(abs(255 - c) for c in border_px) > 6
+        assert 235 <= fill_px[0] <= 250 and 235 <= fill_px[1] <= 250 and 235 <= fill_px[2] <= 251
+
+    # Second run must be idempotent (trimmed=False, file untouched)
+    bytes_after_first = img_path.read_bytes()
+    res2 = mod.trim_whiteboard_whitespace(img_path, padding=24, bg_tolerance=6)
+    assert res2["trimmed"] is False
+    assert res2["old_size"] == [card_w + 48, card_h + 48]
+    assert res2["new_size"] == [card_w + 48, card_h + 48]
+    assert img_path.read_bytes() == bytes_after_first
+
+
+def test_trim_vault_whiteboards_renames_sha8_and_updates_markdown_links(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import hashlib
+    import json
+    from PIL import Image, ImageDraw
+
+    mod = _load_module()
+    vault = tmp_path / "vault"
+    bucket_dir = vault / "docs" / "attachments" / "feishu-doxcnWb01"
+    sources_dir = vault / "docs" / "sources"
+    bucket_dir.mkdir(parents=True)
+    sources_dir.mkdir(parents=True)
+
+    # Build untrimmed 1600x1600 whiteboard JPEG
+    raw_tmp = tmp_path / "raw.jpg"
+    canvas = Image.new("RGB", (1600, 1600), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([160, 64, 160 + 480 - 1, 64 + 320 - 1], fill=(245, 246, 247), outline=(216, 220, 226), width=2)
+    draw.rectangle([200, 100, 400, 220], fill=(20, 140, 90))
+    canvas.save(raw_tmp, format="JPEG", quality=95)
+
+    old_sha = hashlib.sha256(raw_tmp.read_bytes()).hexdigest()[:8]
+    old_name = f"whiteboard-1-tok12345-{old_sha}.jpg"
+    old_img_path = bucket_dir / old_name
+    old_img_path.write_bytes(raw_tmp.read_bytes())
+
+    md_path = sources_dir / "feishu-sample-wb.md"
+    md_path.write_text(
+        "---\ntitle: Sample WB\n---\n\n# Sample WB\n\n"
+        f"![白板](../attachments/feishu-doxcnWb01/{old_name})\n",
+        encoding="utf-8",
+    )
+
+    rc = mod.main(["--trim-whiteboards", "--vault", str(vault), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["discovered_count"] == 1
+    assert payload["trimmed_count"] == 1
+    assert payload["updated_markdown_files"] == ["docs/sources/feishu-sample-wb.md"]
+
+    assert not old_img_path.exists()
+    remaining = list(bucket_dir.iterdir())
+    assert len(remaining) == 1
+    new_img_path = remaining[0]
+    new_sha = hashlib.sha256(new_img_path.read_bytes()).hexdigest()[:8]
+    assert new_sha != old_sha
+    assert new_img_path.name == f"whiteboard-1-tok12345-{new_sha}.jpg"
+
+    with Image.open(new_img_path) as im:
+        assert im.size == (480 + 48, 320 + 48)
+
+    updated_md = md_path.read_text(encoding="utf-8")
+    assert f"![白板](../attachments/feishu-doxcnWb01/whiteboard-1-tok12345-{new_sha}.jpg)" in updated_md
+    assert old_sha not in updated_md
+
+    # Second run is idempotent
+    res_again = mod.trim_vault_whiteboards(vault)
+    assert res_again["trimmed_count"] == 0
+    assert res_again["skipped_count"] == 1
+
+
+def test_import_feishu_doc_auto_trims_whiteboard_on_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from PIL import Image, ImageDraw
+
+    mod = _load_module()
+    vault = tmp_path / "vault"
+    (vault / "docs").mkdir(parents=True)
+
+    def fake_run_lark_json(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        if args[1] == "+fetch":
+            return {
+                "ok": True,
+                "data": {
+                    "document": {
+                        "document_id": "doxcnAutoTrim88",
+                        "content": "<title>Auto Trim WB</title><whiteboard token=\"wbTokAuto88\"/>",
+                    }
+                },
+            }
+        if args[1] == "+media-download":
+            out_prefix = Path(args[args.index("--output") + 1])
+            out_file = out_prefix.with_suffix(".jpg")
+            canvas = Image.new("RGB", (1800, 1800), (255, 255, 255))
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle([160, 80, 160 + 512 - 1, 80 + 256 - 1], fill=(35, 95, 190))
+            canvas.save(out_file, format="JPEG", quality=95)
+            return {"ok": True, "data": {"saved_path": str(out_file)}}
+        raise AssertionError(f"Unexpected lark-cli call: {args}")
+
+    monkeypatch.setattr(mod, "_run_lark_json", fake_run_lark_json)
+
+    res = mod.import_feishu_doc("doxcnAutoTrim88", vault_root=vault)
+    rel_path = res["downloaded_images"]["wbTokAuto88"]
+    archived_path = (vault / "docs" / "sources" / rel_path).resolve()
+    assert archived_path.is_file()
+    with Image.open(archived_path) as im:
+        assert abs(im.width - (512 + 48)) <= 2
+        assert abs(im.height - (256 + 48)) <= 2
+    expected_sha8 = hashlib.sha256(archived_path.read_bytes()).hexdigest()[:8]
+    assert archived_path.stem.endswith(f"-{expected_sha8}")
