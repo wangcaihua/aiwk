@@ -29,7 +29,11 @@ Always read `references/markdown-spec.md` before writing if you are unsure about
 
 ### Step 1: Parse, Archive & Strip Noise (Deterministic, Token-Saving)
 
-Choose a clean lowercase kebab-case slug `paper-<slug>` (e.g., `paper-flash-attention-2`) and run the bundled standalone script:
+Choose a clean, **semantic** lowercase kebab-case slug `paper-<semantic-slug>` derived from the paper's title or core topic (e.g., `paper-context-language-models`, `paper-flash-attention-2`). **NEVER use opaque numeric or arXiv IDs (such as `paper-2609-37725`) as the final `--slug`.**
+
+*(Tip: if you only have an arXiv URL and don't know the paper's title before running Step 1, you can pass a temporary `--bucket` or inspect `manifest.json["title"]` right after Step 1, and ensure the final note written in Step 5 uses the semantic `--slug paper-<semantic-slug>`.)*
+
+Run the bundled standalone script:
 
 ```bash
 python scripts/parse_pdf.py <pdf_path_or_url> \
@@ -131,9 +135,9 @@ What this script does deterministically before you spend any LLM tokens:
 
 ### Step 5: Write to Vault & Validate (0 Errors)
 
-1. 将整理好的完整 Markdown 写入临时文件（例如 `<vault_root>/.aiwiki/tmp/paper-<slug>/note.md`），然后通过 CLI 写入 Vault：
+1. 将整理好的完整 Markdown 写入临时文件（例如 `<vault_root>/.aiwiki/tmp/paper-<semantic-slug>/note.md`），然后通过 CLI 写入 Vault（确保 `--slug` 为基于论文标题生成的语义化 slug，如 `paper-context-language-models`，绝不使用 `paper-2609-37725` 这类无意义编号）：
    ```bash
-   aiwiki write --zone sources --slug paper-<slug> --file <prepared.md> --json
+   aiwiki write --zone sources --slug paper-<semantic-slug> --file <prepared.md> --json
    ```
 2. 执行确定性校验，确认 **0 Error**：
    ```bash
