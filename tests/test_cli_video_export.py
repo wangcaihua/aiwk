@@ -1,4 +1,4 @@
-"""TDD unit tests for `aiwiki export video <lint|compile|preview|render>` CLI subcommands."""
+"""TDD unit tests for `aiwiki video <lint|compile|preview|render>` CLI subcommands."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _sample_compile_result(tmp_path: Path, slug: str = "flash-attention") -> dic
 
 
 # ---------------------------------------------------------------------------
-# 1. `aiwiki export video lint`
+# 1. `aiwiki video lint`
 # ---------------------------------------------------------------------------
 
 
@@ -81,7 +81,7 @@ def test_export_video_lint_ok_json(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     res = runner.invoke(
         app,
-        ["export", "video", "lint", str(script), "--vault", str(tmp_path), "--json"],
+        ["video", "lint", str(script), "--vault", str(tmp_path), "--json"],
     )
     assert res.exit_code == 0, res.output
     data = json.loads(res.stdout)
@@ -107,20 +107,20 @@ def test_export_video_lint_errors_exit_1(tmp_path: Path, monkeypatch: pytest.Mon
     _install_fake_video_export(monkeypatch, lint_fn=fake_lint)
 
     # JSON mode still prints structured payload and exits 1
-    res_json = runner.invoke(app, ["export", "video", "lint", str(script), "--json"])
+    res_json = runner.invoke(app, ["video", "lint", str(script), "--json"])
     assert res_json.exit_code == 1
     data = json.loads(res_json.stdout)
     assert data["ok"] is False
     assert len(data["errors"]) == 1
 
     # Human mode prints Rich summary/table and exits 1
-    res_human = runner.invoke(app, ["export", "video", "lint", str(script)])
+    res_human = runner.invoke(app, ["video", "lint", str(script)])
     assert res_human.exit_code == 1
     assert "MISSING_FRONTMATTER" in res_human.output
 
 
 # ---------------------------------------------------------------------------
-# 2. `aiwiki export video compile`
+# 2. `aiwiki video compile`
 # ---------------------------------------------------------------------------
 
 
@@ -153,7 +153,6 @@ def test_export_video_compile_flags_and_json(tmp_path: Path, monkeypatch: pytest
     res = runner.invoke(
         app,
         [
-            "export",
             "video",
             "compile",
             str(script),
@@ -194,7 +193,7 @@ def test_export_video_compile_no_tts_overrides_tts(tmp_path: Path, monkeypatch: 
 
     _install_fake_video_export(monkeypatch, compile_fn=fake_compile)
 
-    res = runner.invoke(app, ["export", "video", "compile", str(script), "--no-tts"])
+    res = runner.invoke(app, ["video", "compile", str(script), "--no-tts"])
     assert res.exit_code == 0, res.output
     assert captured["tts_override"] == "none"
 
@@ -204,7 +203,7 @@ def test_export_video_compile_rejects_invalid_tts(tmp_path: Path, monkeypatch: p
     script.write_text("# script\n", encoding="utf-8")
     _install_fake_video_export(monkeypatch, compile_fn=lambda *a, **kw: {})
 
-    res = runner.invoke(app, ["export", "video", "compile", str(script), "--tts", "invalid"])
+    res = runner.invoke(app, ["video", "compile", str(script), "--tts", "invalid"])
     assert res.exit_code != 0
     assert "--tts" in res.output
 
@@ -229,13 +228,13 @@ def test_export_video_compile_accepts_all_tts_providers(
         return _sample_compile_result(tmp_path, slug="demo")
 
     _install_fake_video_export(monkeypatch, compile_fn=fake_compile)
-    res = runner.invoke(app, ["export", "video", "compile", str(script), "--tts", provider, "--json"])
+    res = runner.invoke(app, ["video", "compile", str(script), "--tts", provider, "--json"])
     assert res.exit_code == 0, res.output
     assert captured["tts_override"] == provider
 
 
 # ---------------------------------------------------------------------------
-# 3. `aiwiki export video preview`
+# 3. `aiwiki video preview`
 # ---------------------------------------------------------------------------
 
 
@@ -273,7 +272,6 @@ def test_export_video_preview_invokes_remotion_studio(
     res = runner.invoke(
         app,
         [
-            "export",
             "video",
             "preview",
             str(script),
@@ -300,7 +298,7 @@ def test_export_video_preview_invokes_remotion_studio(
 
 
 # ---------------------------------------------------------------------------
-# 4. `aiwiki export video render`
+# 4. `aiwiki video render`
 # ---------------------------------------------------------------------------
 
 
@@ -327,7 +325,6 @@ def test_export_video_render_custom_output_and_json(
     res = runner.invoke(
         app,
         [
-            "export",
             "video",
             "render",
             str(script),
@@ -377,7 +374,7 @@ def test_export_video_render_default_output_path(
 
     res = runner.invoke(
         app,
-        ["export", "video", "render", str(script), "--vault", str(tmp_path), "--json"],
+        ["video", "render", str(script), "--vault", str(tmp_path), "--json"],
     )
     assert res.exit_code == 0, res.output
     data = json.loads(res.stdout)
@@ -407,7 +404,7 @@ def test_export_video_render_propagates_failure(
     )
     monkeypatch.setattr("aiwiki.cli.subprocess.run", mock_run)
 
-    res = runner.invoke(app, ["export", "video", "render", str(script), "--json"])
+    res = runner.invoke(app, ["video", "render", str(script), "--json"])
     assert res.exit_code == 2
     data = json.loads(res.stdout)
     assert data["ok"] is False
@@ -422,7 +419,7 @@ def test_export_video_render_missing_renderer_dir_exits_1(
     _install_fake_video_export(monkeypatch, compile_fn=lambda *a, **kw: {})
     monkeypatch.setattr("aiwiki.cli._video_renderer_dir", lambda: tmp_path / "nonexistent")
 
-    res = runner.invoke(app, ["export", "video", "render", str(script), "--json"])
+    res = runner.invoke(app, ["video", "render", str(script), "--json"])
     assert res.exit_code == 1
     data = json.loads(res.stdout)
     assert data["ok"] is False
@@ -437,6 +434,6 @@ def test_export_video_preview_missing_renderer_dir_exits_1(
     _install_fake_video_export(monkeypatch, compile_fn=lambda *a, **kw: {})
     monkeypatch.setattr("aiwiki.cli._video_renderer_dir", lambda: tmp_path / "nonexistent")
 
-    res = runner.invoke(app, ["export", "video", "preview", str(script)])
+    res = runner.invoke(app, ["video", "preview", str(script)])
     assert res.exit_code == 1
 

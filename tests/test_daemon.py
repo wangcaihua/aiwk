@@ -729,3 +729,150 @@ def test_daemon_coverage_remaining_branches(
     monkeypatch.setattr(dserver.signal, "signal", lambda s, h: captured_handlers.__setitem__(s, h))
     dserver.run_daemon(vault)
     assert signal.SIGTERM in captured_handlers
+
+
+def test_daemon_request_per_endpoint_and_configurable_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """daemon_request uses 300s for long endpoints, 30s for fast ones, and honors env & explicit overrides."""
+    from aiwiki.daemon import client as dclient
+
+    vault = tmp_path / "timeout_vault"
+    (vault / "docs").mkdir(parents=True)
+    monkeypatch.delenv("AIWIKI_DAEMON_TIMEOUT", raising=False)
+
+    recorded: list[tuple[str, float]] = []
+
+    def fake_raw_unix_request(
+        vault_root: Path,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, dict[str, Any]]:
+        recorded.append((path, timeout))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(dclient, "_raw_unix_request", fake_raw_unix_request)
+
+    long_endpoints = ("/write", "/sync", "/fuse", "/weave", "/lint", "/media/put")
+    assert "/parse-pdf" not in dclient.LONG_RUNNING_ENDPOINTS
+    for ep in long_endpoints:
+        daemon_request(vault, "POST", ep, {}, auto_start=False)
+    assert [(ep, to) for ep, to in recorded] == [(ep, 300.0) for ep in long_endpoints]
+
+    recorded.clear()
+    fast_endpoints = ("/search", "/read", "/links")
+    for ep in fast_endpoints:
+        daemon_request(vault, "POST", ep, {}, auto_start=False)
+    assert [(ep, to) for ep, to in recorded] == [(ep, 30.0) for ep in fast_endpoints]
+
+    # Env var overrides per-endpoint default
+    recorded.clear()
+    monkeypatch.setenv("AIWIKI_DAEMON_TIMEOUT", "420.5")
+    daemon_request(vault, "POST", "/search", {}, auto_start=False)
+    daemon_request(vault, "POST", "/media/put", {}, auto_start=False)
+    assert recorded == [("/search", 420.5), ("/media/put", 420.5)]
+
+    # Explicit timeout arg takes precedence over AIWIKI_DAEMON_TIMEOUT
+    recorded.clear()
+    daemon_request(vault, "POST", "/media/put", {}, auto_start=False, timeout=12.5)
+    assert recorded == [("/media/put", 12.5)]
+
+    # Invalid env var falls back cleanly to endpoint default
+    recorded.clear()
+    monkeypatch.setenv("AIWIKI_DAEMON_TIMEOUT", "not-a-float")
+    daemon_request(vault, "POST", "/write", {}, auto_start=False)
+    daemon_request(vault, "POST", "/search", {}, auto_start=False)
+    assert recorded == [("/write", 300.0), ("/search", 30.0)]
+
+
+def test_media_put_does_not_block_while_write_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DaemonService.media_put() must not block while _write_lock is held (and parse_pdf is removed)."""
+    import aiwiki.ingest_tools as ingest_tools
+    from aiwiki.daemon.service import DaemonService
+
+    vault = tmp_path / "vault_media_nonblock"
+    (vault / "docs").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        ingest_tools,
+        "put_media",
+        lambda vr, src_path_or_url, bucket: {"stored": True, "bucket": bucket, "source": src_path_or_url},
+    )
+
+    svc = DaemonService(vault)
+    assert not hasattr(svc, "parse_pdf")
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_write_lock() -> None:
+        with svc._write_lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_write_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=2.0)
+    try:
+        t0 = time.monotonic()
+        media_res = svc.media_put("https://example.com/fig1.png", bucket="papers")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.2, f"media_put blocked for {elapsed:.3f}s while _write_lock was held"
+        assert media_res["stored"] is True
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+        svc.close()
+
+
+def test_broken_pipe_during_response_send_does_not_retry_500(tmp_path: Path) -> None:
+    """BrokenPipeError/ConnectionResetError during response send logs a warning and does not send 500."""
+    from aiwiki.daemon.server import _make_handler_class
+
+    vault = tmp_path / "vault_broken_pipe"
+    (vault / "docs").mkdir(parents=True)
+
+    srv = DaemonServer(vault, service_factory=MockDaemonService, enable_watcher=False)
+    try:
+        handler_cls = _make_handler_class(srv)
+
+        for exc_cls in (BrokenPipeError, ConnectionResetError):
+            handler = handler_cls.__new__(handler_cls)
+            handler.path = "/sync"
+            handler.headers = {"Content-Length": "2"}
+            handler._read_json_body = lambda: {}  # type: ignore[method-assign]
+
+            sent_statuses: list[int] = []
+
+            def failing_send_json(status: int, body: dict[str, Any], _exc_cls=exc_cls) -> None:
+                sent_statuses.append(status)
+                raise _exc_cls("client gone")
+
+            handler._send_json = failing_send_json  # type: ignore[method-assign]
+
+            # Must not raise and must not re-attempt _send_json(500)
+            handler.do_POST()
+            assert sent_statuses == [200]
+
+        # Also verify do_GET handles BrokenPipeError cleanly
+        get_handler = handler_cls.__new__(handler_cls)
+        get_handler.path = "/health"
+        get_statuses: list[int] = []
+
+        def failing_get_send(status: int, body: dict[str, Any]) -> None:
+            get_statuses.append(status)
+            raise BrokenPipeError("client gone on GET")
+
+        get_handler._send_json = failing_get_send  # type: ignore[method-assign]
+        get_handler.do_GET()
+        assert get_statuses == [200]
+
+        log_text = daemon_logs(vault, lines=50)
+        assert "Client disconnected before response on /sync" in log_text
+        assert "Client disconnected before response on /health" in log_text
+        assert "Internal error on /sync" not in log_text
+    finally:
+        srv.cleanup()

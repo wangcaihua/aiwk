@@ -27,6 +27,36 @@ LOG_FILE = "daemon.log"
 # macOS AF_UNIX sun_path limit is 104 bytes; keep a safe margin.
 _MAX_UNIX_SOCK_BYTES = 95
 
+DEFAULT_FAST_TIMEOUT = 30.0
+DEFAULT_LONG_TIMEOUT = 300.0
+LONG_RUNNING_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "/write",
+        "/sync",
+        "/fuse",
+        "/weave",
+        "/lint",
+        "/media/put",
+    }
+)
+
+
+def _resolve_request_timeout(path: str, timeout: float | None) -> float:
+    """Resolve IPC timeout: explicit arg > AIWIKI_DAEMON_TIMEOUT env > per-endpoint default."""
+    if timeout is not None:
+        return float(timeout)
+    env_raw = os.environ.get("AIWIKI_DAEMON_TIMEOUT", "").strip()
+    if env_raw:
+        try:
+            env_val = float(env_raw)
+            if env_val > 0:
+                return env_val
+        except ValueError:
+            pass
+    if path in LONG_RUNNING_ENDPOINTS:
+        return DEFAULT_LONG_TIMEOUT
+    return DEFAULT_FAST_TIMEOUT
+
 
 class DaemonError(RuntimeError):
     """Error returned by aiwiki-daemon or IPC transport."""
@@ -283,14 +313,21 @@ def daemon_request(
     path: str,
     payload: dict[str, Any] | None = None,
     auto_start: bool = True,
-    timeout: float = 30.0,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Send an HTTP+JSON request to aiwiki-daemon over Unix socket."""
     vault_resolved = Path(vault_root).resolve()
     if auto_start:
         ensure_daemon(vault_resolved)
+    effective_timeout = _resolve_request_timeout(path, timeout)
     try:
-        status, data = _raw_unix_request(vault_resolved, method, path, payload=payload, timeout=timeout)
+        status, data = _raw_unix_request(
+            vault_resolved,
+            method,
+            path,
+            payload=payload,
+            timeout=effective_timeout,
+        )
     except (OSError, http.client.HTTPException) as exc:
         raise DaemonError(503, f"Failed to communicate with aiwiki-daemon: {exc}") from exc
     if status >= 400:

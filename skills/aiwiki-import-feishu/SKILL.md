@@ -1,0 +1,108 @@
+---
+name: aiwiki-import-feishu
+description: >
+  Import a Feishu / Lark document (Docx or Wiki page URL/token) into an AIWiki Obsidian
+  Vault under docs/sources/ as compliant Markdown. Fetches document content and metadata
+  via any Feishu reader/CLI/skill, localizes embedded images and whiteboards via
+  aiwiki media put, normalizes multi-column figures and LaTeX math per markdown-spec.md,
+  writes via aiwiki write --zone sources, and validates 0 errors with aiwiki lint. Use
+  whenever the user asks to import, archive, or ingest a Feishu / Lark document or Wiki
+  page into AIWiki.
+---
+
+# AIWiki Import Feishu / Lark Document (`aiwiki-import-feishu`)
+
+Portable, runtime-agnostic skill for importing a Feishu / Lark document (Docx or Wiki page) into an AIWiki Obsidian Vault (`docs/sources/`) as compliant Markdown.
+
+Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any available Feishu reader and core `aiwiki` CLI primitives.
+
+## Bundled References
+
+- Format contract: `references/markdown-spec.md` (symlink to `specs/markdown-spec.md`)
+
+Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
+
+## Prerequisites
+
+- Any Feishu / Lark reader capable of fetching document content, metadata, and embedded media (e.g., `lark-cli`, Feishu MCP/skill such as `lark-doc` / `lark-wiki` / `lark-whiteboard`, or Feishu OpenAPI).
+- AIWiki CLI (`aiwiki`) or MCP (`wiki_*`) pointing at the target Vault.
+
+---
+
+## Workflow
+
+### Step 1: Fetch Document & Metadata
+
+Retrieve the Feishu document by URL or token (`doc_token` / `wiki_token`):
+1. Record `title`, canonical `source_url`, `feishu_doc_token`, and last updated date (`YYYY-MM-DD`).
+2. Extract all body blocks: headings, paragraphs, lists, code blocks (with language tags), callouts, tables, equations, embedded images, and whiteboards (exported as preview images).
+3. Choose a clean lowercase kebab-case slug `feishu-<slug>` (derived from title or token).
+
+### Step 2: Localize All Media Assets
+
+For every embedded image or exported whiteboard preview, download it locally and archive it into a dedicated attachment bucket with SHA-256 deduplication:
+
+```bash
+aiwiki media put <local-image-path> --bucket feishu-<token> --json
+```
+
+- Use the returned relative path (e.g., `../attachments/feishu-<token>/<hash>.png`) in the Markdown.
+- **Never** leave temporary Feishu image tokens, local `/tmp` paths, or expiring remote URLs in the final document.
+
+### Step 3: Normalize Layout to `references/markdown-spec.md`
+
+- **Headings**: Ensure a single `# H1` matching frontmatter `title`, followed by logical `## H2` sections for clean chunk alignment and `aiwiki read --section` support.
+- **Multi-column / side-by-side images**: Convert Feishu multi-column `<grid>` / side-by-side image layouts into standard Markdown image tables (images on row 1, `:---:` centered alignment on row 2, captions on row 3):
+  ```markdown
+  | ![图 1：左图说明](../attachments/feishu-<token>/img1.png) | ![图 2：右图说明](../attachments/feishu-<token>/img2.png) |
+  | :---: | :---: |
+  | 图 1：左图说明 | 图 2：右图说明 |
+  ```
+  **STRICTLY FORBIDDEN** inside image tables: Obsidian width overrides (`![alt|500](...)`) and raw HTML `<img>` tags.
+- **Math equations (Obsidian + MkDocs compatible)**:
+  - Inline math: tight delimiters `$...$` with no leading/trailing spaces inside `$`.
+  - Display math: `$$` on standalone opening and closing lines immediately adjacent to surrounding text.
+- **Cross-links**: If the document references another Feishu doc or concept already in the Vault, check first:
+  ```bash
+  aiwiki search "<title-or-concept>" --scope all --json
+  ```
+  Link matching Vault pages using standard relative Markdown paths (e.g., `[Title](../sources/feishu-xxx.md)` or `[Concept](../wiki/entities/<slug>.md)`). Never use absolute paths or `[[wikilink]]` in `sources/`.
+
+### Step 4: Write to Vault
+
+Prepare the complete Markdown file with required frontmatter:
+
+```yaml
+---
+title: <Document Title>
+zone: sources
+kind: feishu
+aliases: []
+tags: [<lowercase-kebab-case-tags>]
+source_url: <feishu-url>
+feishu_doc_token: <doc-token>
+skill: aiwiki-import-feishu
+status: active
+updated_at: <YYYY-MM-DD>
+---
+```
+
+Write through the standardized CLI primitive (auto-normalizes math, validates format, and triggers incremental sync):
+
+```bash
+aiwiki write --zone sources --slug feishu-<slug> --file <prepared.md> --json
+```
+
+### Step 5: Verify & Cross-Link
+
+Run deterministic validation and confirm **0 errors**:
+
+```bash
+aiwiki lint --json
+```
+
+- Fix any broken links, missing attachments, invalid image-table syntax, or frontmatter errors and re-run `aiwiki write` + `aiwiki lint --json` until passing.
+- Optionally search existing knowledge pages to identify `wiki/` pages that should connect to this imported source:
+  ```bash
+  aiwiki search "<key concepts>" --scope wiki --json
+  ```

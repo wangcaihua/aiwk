@@ -201,14 +201,7 @@ class DaemonService:
     def media_put(self, src_path_or_url: str, bucket: str) -> dict[str, Any]:
         from aiwiki.ingest_tools import put_media
 
-        with self._write_lock:
-            return put_media(self.vault_root, src_path_or_url=src_path_or_url, bucket=bucket)
-
-    def parse_pdf(self, path_or_url: str, bucket: str | None = None) -> dict[str, Any]:
-        from aiwiki.ingest_tools import parse_pdf
-
-        with self._write_lock:
-            return parse_pdf(self.vault_root, path_or_url=path_or_url, bucket=bucket)
+        return put_media(self.vault_root, src_path_or_url=src_path_or_url, bucket=bucket)
 
     def weave(
         self,

@@ -177,3 +177,7 @@ def test_vault_lifecycle_end_to_end(vault):
     # --- a clean vault passes lint without broken links
     lint = vault.cli("lint")
     assert lint["summary"]["broken_links"] == 0, lint["issues"]
+
+    # --- removed import/export/parse-pdf commands are absent from core CLI
+    for removed in ("import", "export", "parse-pdf"):
+        assert vault.cli_fail(removed).returncode != 0

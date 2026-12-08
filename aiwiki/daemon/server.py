@@ -74,21 +74,30 @@ def _make_handler_class(daemon_server: "DaemonServer") -> type[http.server.BaseH
                 raise ValueError("Request JSON body must be an object")
             return data
 
+        def _send_json_safe(self, status: int, body: dict[str, Any]) -> None:
+            try:
+                self._send_json(status, body)
+            except (BrokenPipeError, ConnectionResetError):
+                daemon_server.logger.warning("Client disconnected before response on %s", self.path)
+
         def do_GET(self) -> None:
-            if self.path == "/health":
-                self._send_json(200, daemon_server.health_payload())
-                return
-            self._send_json(404, {"error": f"Unknown endpoint: GET {self.path}"})
+            try:
+                if self.path == "/health":
+                    self._send_json(200, daemon_server.health_payload())
+                    return
+                self._send_json(404, {"error": f"Unknown endpoint: GET {self.path}"})
+            except (BrokenPipeError, ConnectionResetError):
+                daemon_server.logger.warning("Client disconnected before response on %s", self.path)
 
         def do_POST(self) -> None:
             try:
                 payload = self._read_json_body()
             except Exception as exc:
-                self._send_json(400, {"error": str(exc), "error_type": type(exc).__name__})
+                self._send_json_safe(400, {"error": str(exc), "error_type": type(exc).__name__})
                 return
 
             if self.path == "/shutdown":
-                self._send_json(200, {"status": "shutting_down", "pid": os.getpid()})
+                self._send_json_safe(200, {"status": "shutting_down", "pid": os.getpid()})
                 threading.Thread(target=daemon_server.shutdown, daemon=True).start()
                 return
 
@@ -101,13 +110,12 @@ def _make_handler_class(daemon_server: "DaemonServer") -> type[http.server.BaseH
                 "/write": "write",
                 "/lint": "lint",
                 "/media/put": "media_put",
-                "/parse-pdf": "parse_pdf",
                 "/weave": "weave",
             }
             attr = route_attrs.get(self.path)
             fn = getattr(daemon_server.service, attr, None) if attr else None
             if fn is None:
-                self._send_json(404, {"error": f"Unknown endpoint: POST {self.path}"})
+                self._send_json_safe(404, {"error": f"Unknown endpoint: POST {self.path}"})
                 return
 
             try:
@@ -117,12 +125,14 @@ def _make_handler_class(daemon_server: "DaemonServer") -> type[http.server.BaseH
                 elif self.path == "/fuse" and not payload.get("dry_run"):
                     daemon_server.record_slow_fuse()
                 self._send_json(200, result)
+            except (BrokenPipeError, ConnectionResetError):
+                daemon_server.logger.warning("Client disconnected before response on %s", self.path)
             except (ValueError, FileNotFoundError, KeyError, TypeError) as exc:
                 daemon_server.logger.warning("Client error on %s: %s", self.path, exc)
-                self._send_json(400, {"error": str(exc), "error_type": type(exc).__name__})
+                self._send_json_safe(400, {"error": str(exc), "error_type": type(exc).__name__})
             except Exception as exc:
                 daemon_server.logger.exception("Internal error on %s", self.path)
-                self._send_json(500, {"error": str(exc), "error_type": type(exc).__name__})
+                self._send_json_safe(500, {"error": str(exc), "error_type": type(exc).__name__})
 
     return _DaemonRequestHandler
 

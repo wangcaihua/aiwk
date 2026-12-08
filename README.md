@@ -12,7 +12,7 @@ AIWiki 将你的个人手写笔记、外部导入文献（PDF / 飞书 / 网页 
 - [环境要求与安装指南](#环境要求与安装指南)
 - [配置说明（`.env` 与默认 Vault）](#配置说明env-与默认-vault)
 - [5 分钟快速上手（完整闭环）](#5-分钟快速上手完整闭环)
-- [接入 AI Agent（MCP Server 与便携导入/导出）](#接入-ai-agentmcp-server-与便携导入导出)
+- [接入 AI Agent（MCP Server 与便携 Skills）](#接入-ai-agentmcp-server-与便携-skills)
 - [常用命令速查表](#常用命令速查表)
 - [后台守护进程运维与常见问题排查](#后台守护进程运维与常见问题排查)
 - [进阶文档与测试](#进阶文档与测试)
@@ -25,7 +25,7 @@ AIWiki 将你的个人手写笔记、外部导入文献（PDF / 飞书 / 网页 
 flowchart LR
     subgraph Input["外部输入与人类创作"]
         H["Obsidian 手写笔记<br/>(docs/notes/ · AI 只读)"]
-        S["PDF / Markdown / 飞书 / 网页 / Mem0<br/>(aiwiki import + 便携 Reference)"]
+        S["PDF / 飞书 / 网页 / Mem0 / 导出<br/>(便携 skills/ 单一实现)"]
     end
 
     subgraph Vault["唯一事实源: Obsidian Vault (Markdown + Git)"]
@@ -67,8 +67,8 @@ flowchart LR
    - **词条织网（`weave`）**：采用「H2 证据引文反幻觉抽取 → 收录门控与候选观察池（`entity_candidates`）→ 别名+向量双阶段实体消歧 → Aho-Corasick `O(L)` 线性时间上下文感知织网（**0 LLM 成本** + 多义词消歧 + Link Budget 密度控制）」，构建高信噪比的 `wiki/entities/` 知识网络。
 4. **本地 Qdrant 稠密语义 + `jieba` 中文增强 BM25 混合检索**
    内置中英混合分词器（解决中文整句坍缩导致的关键词漏召回，同时完整保留 `FP8`、`FlashAttention-2` 等代码/术语 token），结合稠密向量与 BM25 双路并集准入、自适应 Sigmoid 归一化与 RRF 融合排序（`all` 分区下 `wiki/` 沉淀页默认享 `1.15x` 权威加权）。只读检索与后台写任务锁分离，全程毫秒级非阻塞响应。
-5. **Import / Export 与任意 Agent + Skill 彻底解耦**
-   PDF 与本地 Markdown 内置确定性解析归档管线；飞书、网页、记忆库（Mem0）等外部连接器通过便携规范（`references/*.md` + `specs/markdown-spec.md`）与底层原子原语（`write` / `media put` / `lint`）彻底解耦，不绑定任何特定 Agent 框架。
+5. **Import / Export 全部收敛于 `skills/` 单一实现，核心零耦合**
+   核心 `aiwiki` 包仅保留纯数据原语与知识引擎（CLI + 9 工具薄 MCP），不耦合任何外部源解析或平台导出逻辑；所有导入/导出工作流（`aiwiki-import-pdf`、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`）全部作为便携 Agent Skill 收敛在 `skills/` 目录中，统一通过软链接共享 [`specs/markdown-spec.md`](specs/markdown-spec.md) 契约，并调用核心原语（`write` / `media put` / `lint` / `video`）入库或渲染。
 
 ---
 
@@ -87,23 +87,25 @@ flowchart LR
 克隆或进入仓库根目录后，推荐使用可编辑模式安装（安装后终端直接可用 `aiwiki` 与 `aiwiki-mcp` 两个命令）：
 
 ```bash
-# 方式 A：标准安装（包含核心 CLI、守护进程、PDF 解析、本地 Qdrant+BM25 与 MCP Server）
+# 方式 A：轻量核心安装（包含核心 CLI、守护进程、本地 Qdrant+BM25 与 MCP Server）
 pip install -e .
 
-# 方式 B：推荐完整安装（额外包含 watchdog 实时文件监听与 MkDocs Material 网页预览）
-pip install -e ".[watch,docs]"
+# 方式 B：推荐完整安装（额外包含 watchdog 实时监听、MkDocs 预览以及 PDF Skill 解析依赖 pymupdf/pymupdf4llm）
+pip install -e ".[watch,docs,pdf]"
 
 # 方式 C：开发者全量安装（额外包含 pytest / pytest-cov 测试套件）
-pip install -e ".[watch,docs,dev]"
+pip install -e ".[watch,docs,pdf,dev]"
 ```
 
 如果你使用 [`uv`](https://github.com/astral-sh/uv)，同样可以一键安装：
 
 ```bash
-uv pip install -e ".[watch,docs]"
+uv pip install -e ".[watch,docs,pdf]"
 ```
 
-> **提示**：未安装可选依赖 `watchdog` 时，`aiwiki-daemon` 会自动平滑降级为轻量文件快照轮询（`polling`），不影响任何核心功能。
+> **提示**：
+> - 未安装可选依赖 `watchdog` 时，`aiwiki-daemon` 会自动平滑降级为轻量文件快照轮询（`polling`），不影响任何核心功能；
+> - `pymupdf` / `pymupdf4llm` 已移至可选依赖 `pdf`（仅在使用 `skills/aiwiki-import-pdf` 解析论文 PDF 时需要），保持核心 `aiwiki` 包极简轻量。
 
 ### 3. 验证安装
 
@@ -236,15 +238,18 @@ updated_at: 2026-12-08
 EOF
 ```
 
-#### 2) 使用 `aiwiki import` 导入 PDF 与本地 Markdown
-`pdf` 与 `md` 内置开箱即用的确定性归档与解析管线（PDF 原件与内嵌插图自动归档至 `docs/attachments/<bucket>/`）：
+#### 2) 使用核心原语写入或通过便携 Skills 导入外部资料
+你可以直接用 `aiwiki write` / `aiwiki media put` 写入 Markdown 与归档附件；对于 PDF 论文、飞书文档、网页或 Mem0 记忆库，推荐安装 `skills/` 中的便携 Skill 由任意 Agent 编排入库：
 
 ```bash
-# 导入本地 PDF 或在线论文 PDF URL（自动提取正文与图片并落盘至 docs/sources/）
-aiwiki import -t pdf https://arxiv.org/pdf/2205.14135.pdf --bucket flash-attn
+# 直接写入本地 Markdown 文档（自动规范化公式、补全 Frontmatter 并触发快轨同步）
+aiwiki write --zone sources --slug flash-attn-notes --file ./my-draft.md --json
 
-# 导入已有本地 Markdown 文件（可通过 --zone 指定落入 sources / notes / wiki）
-aiwiki import -t md ./my-draft.md --zone sources --slug flash-attn-notes
+# 归档本地图片或附件（SHA-256 去重）
+aiwiki media put ./arch-diagram.png --bucket flash-attn --json
+
+# 安装全部便携 Import/Export Skills（软链到 ~/.agents/skills/ 或 ~/.claude/skills/）
+ln -s "$(pwd)"/skills/* ~/.agents/skills/
 ```
 
 ### Step 3：混合检索、H2 章节精读与图谱邻域展开
@@ -298,9 +303,9 @@ aiwiki serve
 
 ---
 
-## 接入 AI Agent（MCP Server 与便携导入/导出）
+## 接入 AI Agent（MCP Server 与便携 Skills）
 
-AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Server（`aiwiki-mcp`）**暴露；第三方平台（飞书、网页、Mem0 记忆库）通过**便携 Skill/Reference 规范**按需驱动，绝不把第三方 SDK 凭证耦合进后台守护进程。
+AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Server（`aiwiki-mcp`）**暴露 9 个纯核心工具；所有外部平台导入与导出工作流（PDF、飞书、网页、Mem0、视频）全部收敛在 **`skills/` 目录下的单一实现便携 Skill** 中，绝不把外部源解析逻辑或第三方 SDK 凭证耦合进核心包与后台守护进程。
 
 ### 1. 配置 MCP Server（`aiwiki-mcp`）
 
@@ -326,7 +331,7 @@ AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Se
 >   claude mcp add aiwiki -e AIWIKI_VAULT=/absolute/path/to/my_vault -- $(which aiwiki-mcp)
 >   ```
 
-#### 10 个核心 MCP 工具清单
+#### 9 个核心 MCP 工具清单
 
 所有 MCP 工具均自动通过 `ensure_daemon()` 幂等唤醒并转发至本地 `aiwiki-daemon`，支持与终端 CLI 及 Obsidian 编辑器安全并发：
 
@@ -337,42 +342,44 @@ AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Se
 | `wiki_links` | `path`, `hops=1`, `direction="both"` | 查询文档在知识图谱中的 1~3 跳入链/出链邻居节点 |
 | `wiki_write` | `zone`, `slug`, `content`, `frontmatter=None`, `patch=False` | 按统一规范写入或局部 Patch 更新文档，自动规范化公式并触发快轨同步 |
 | `wiki_media_put` | `src_path_or_url`, `bucket` | 下载或归档本地图片/PDF 至 `docs/attachments/<bucket>/`（按 SHA-256 去重） |
-| `wiki_parse_pdf` | `path_or_url`, `bucket=None` | 归档本地/在线 PDF，提取结构化 Markdown 与内嵌图片清单 |
 | `wiki_lint` | `fix_links=False`, `semantic=False` | 运行一致性健康审计（断链、缺附件、Schema 校验；可选跨页矛盾语义检查） |
 | `wiki_sync` | `full=False`, `dry_run=False`, `explain=False` | 手动触发快轨增量或全量索引同步 |
 | `wiki_fuse` | `dry_run=False`, `explain=False` | 手动触发慢轨专题页融合与 `wiki/` 断链修复 |
 | `wiki_weave` | `source_paths=None`, `extract=True`, `autolink=True`, `dry_run=False` | 触发细粒度词条抽取消歧与确定性自动织网 |
 
-### 2. 配合任意 Agent 完成飞书、网页、记忆库导入导出
+### 2. 安装与使用便携 Import / Export Skills（`skills/` 单一实现）
 
-对于飞书文档（`feishu`）、网页（`web`）与记忆库（`mem0`），AIWiki 内置了与运行时无关的便携操作规范（位于 `references/` 目录，遵循 [`specs/markdown-spec.md`](specs/markdown-spec.md) 格式契约）。
+所有外部导入与导出能力严格只有**一份实现**，统一存放在仓库 [`skills/`](skills/) 目录中，各 Skill 通过软链接共享根目录的 [`specs/markdown-spec.md`](specs/markdown-spec.md)：
 
-任意具备对应平台读取/写入能力的 Agent（例如配有飞书 Skill/CLI、浏览器抓取或 Mem0 工具的 Agent），只需两步即可完成高保真双向同步：
+| Skill 目录 | 方向 | 说明 |
+|---|---|---|
+| `skills/aiwiki-import-pdf` | 导入 | 深度精读学术/技术 PDF（内置 `scripts/parse_pdf.py` 确定性剥离参考文献/附录、归档 PDF 与插图；需安装 `.[pdf]`） |
+| `skills/aiwiki-import-feishu` | 导入 | 飞书云文档导入（本地化图片与多图分栏表格还原，遵循统一 Markdown 契约） |
+| `skills/aiwiki-import-web` | 导入 | 网页文章抓取、去噪、图片本地化与规范化落盘 |
+| `skills/aiwiki-import-mem0` | 导入 | Mem0 记忆库同步导入至 `docs/sources/` |
+| `skills/aiwiki-export-feishu` | 导出 | 单页或按主题综合导出至飞书文档，支持 `feishu_doc_token` 原位无损更新（0 向量重嵌入） |
+| `skills/aiwiki-export-video` | 导出 | 将知识库专题编排为分镜脚本并调用 `aiwiki video <lint\|compile\|preview\|render>` 渲染 1080p MP4 |
 
-#### 外部源导入工作流（以飞书 / 网页 / Mem0 为例）
+#### 一键安装 Skills 到 Agent 环境
 
 ```bash
-# 1. 打印对应源的便携导入规范（Agent 读取后即可获知完整的字段、多图排版与媒体本地化契约）
-aiwiki import -t feishu --show-ref
-aiwiki import -t web --show-ref
-aiwiki import -t mem0 --show-ref
+# 安装到 Antigravity / Codex / 通用 Agent 目录
+mkdir -p ~/.agents/skills
+ln -s /path/to/mem0/skills/* ~/.agents/skills/
 
-# 2. Agent 按规范抓取内容后，调用原子原语本地化所有图片并规范化写入 Vault：
+# 或安装到 Claude Code 目录
+mkdir -p ~/.claude/skills
+ln -s /path/to/mem0/skills/* ~/.claude/skills/
+```
+
+安装完成后，任意 Agent 只需按对应 Skill 的 `SKILL.md` 指引抓取或编排内容，并调用核心原子原语即可完成高保真入库与校验：
+
+```bash
+# 本地化图片/附件 -> 规范化写入 Vault -> 零错误体检
 aiwiki media put ./downloaded-diagram.png --bucket feishu-doxcnXXX --json
 aiwiki write --zone sources --slug feishu-arch-design --file ./prepared.md --json
 aiwiki lint --json
 ```
-
-#### 导出到飞书工作流（支持 `feishu_doc_token` 原位更新）
-
-```bash
-# 查看飞书高保真导出规范（支持单页导出与按主题多页综合导出）
-aiwiki export feishu --show-ref
-# 等价快捷命令：
-aiwiki export ref feishu
-```
-
-Agent 按导出规范读取 Vault 页面、将多图 Markdown 表格还原为飞书分栏图片并创建/更新飞书文档后，只需用 `aiwiki write --patch` 将返回的 `feishu_doc_token` 回写至源文件 Frontmatter（仅触发 `M0` 元数据更新，**0 向量重嵌入成本**），后续再次导出即可实现**原位无损更新**。
 
 ---
 
@@ -383,20 +390,16 @@ Agent 按导出规范读取 Vault 页面、将多图 Markdown 表格还原为飞
 | 类别 | 命令示例 | 说明 |
 |---|---|---|
 | **初始化** | `aiwiki init [-o <vault>] [--no-daemon]` | 初始化统一 Vault、Obsidian 四色图谱、多图 CSS、Git 并拉起守护进程 |
-| **资料导入** | `aiwiki import -t pdf <path-or-url> [-b <bucket>] [-s <slug>]` | 确定性归档并解析 PDF 论文/文档入库（默认落入 `sources` 分区） |
-| **资料导入** | `aiwiki import -t md <file> [-z sources\|notes\|wiki] [-s <slug>]` | 导入本地 Markdown（省略 `<file>` 时支持从 `stdin` 读取） |
-| **便携导入规范** | `aiwiki import -t <feishu\|web\|mem0> --show-ref` | 输出便携导入规范全文，供任意 AI Agent 配合 `aiwiki write` 入库 |
 | **混合检索** | `aiwiki search "<query>" [-m hybrid\|semantic\|keyword] [-s all\|wiki\|notes\|sources] [-k 5] [--threshold 0.35] [--explain]` | 按页面聚合展示最佳命中切片，`--explain` 可查看稠密语义与 BM25 分项得分 |
 | **章节精读** | `aiwiki read <rel-path> [--section "<H2标题>"] [--json]` | 读取 `docs/` 下指定文档全文或单个 H2 章节（如 `wiki/topics/attention.md`） |
 | **图谱邻域** | `aiwiki links <rel-path> [--hops 1..3] [-d both\|out\|in]` | 查询文档在 SQLite 图谱表中的多跳入边与出边邻接页面 |
 | **规范写入** | `aiwiki write -z <zone> -s <slug> [-f <file> \| --content "..."] [--patch]` | 原子写入或局部 Patch Markdown，自动规范化公式并触发快轨同步 |
 | **附件归档** | `aiwiki media put <path-or-url> -b <bucket>` | 下载/复制图片或附件至 `docs/attachments/<bucket>/`（SHA-256 去重） |
-| **PDF 解析** | `aiwiki parse-pdf <path-or-url> [-b <bucket>] [--json]` | 仅归档 PDF 并提取 Markdown 与图片清单（不自动写 `sources/` 文档） |
 | **快轨同步** | `aiwiki sync [--full] [--dry-run] [--explain]` | 触发增量同步（`--full` 清空重建衍生索引；`--dry-run --explain` 诊断变更分级） |
 | **慢轨融合** | `aiwiki fuse [--dry-run] [--explain]` | 消费 `pending_impacts` 队列，融合/新建 `wiki/topics/` 专题页并隔离提交 Git |
 | **词条织网** | `aiwiki weave [--no-extract] [--no-autolink] [--dry-run]` | 细粒度词条抽取消歧与 `wiki/` 0 LLM 自动内链织网 |
 | **健康检查** | `aiwiki lint [--fix-links] [--semantic]` | 检查 Frontmatter、断链、缺附件、图片表格规范；`--semantic` 审计陈旧页与跨页矛盾 |
-| **导出规范** | `aiwiki export feishu --show-ref` / `aiwiki export ref <feishu\|video>` | 打印外部平台便携导出规范（另提供 `aiwiki export video` 分镜脚本校验与渲染） |
+| **视频渲染** | `aiwiki video <lint\|compile\|preview\|render> <script.md>` | 视频分镜脚本确定性校验、Remotion 资源编译、本地预览与 MP4 渲染 |
 | **本地浏览** | `aiwiki vault` / `aiwiki serve` | 在 Obsidian 中打开 Vault，或启动 MkDocs Material 本地网页预览 |
 | **守护进程** | `aiwiki daemon <status\|start\|stop\|restart\|logs>` | 查看和管理当前 Vault 的 `aiwiki-daemon` 后台进程 |
 
@@ -458,8 +461,8 @@ aiwiki sync --full
 ## 进阶文档与测试
 
 - **架构设计单一事实源**：[`DESIGN.md`](DESIGN.md)（四级变更分类器、五阶段词条织网算法、SQLite 表结构与守护进程并发模型详解）
-- **统一 Markdown 格式契约**：[`specs/markdown-spec.md`](specs/markdown-spec.md)（Frontmatter 字段枚举、数学公式、多图表格与内链规范）
-- **便携外部源导入/导出规范**：[`references/`](references/)（`import-feishu.md`、`import-pdf.md`、`import-web.md`、`import-mem0.md`、`export-feishu.md`）
+- **统一 Markdown 格式契约**：[`specs/markdown-spec.md`](specs/markdown-spec.md)（Frontmatter 字段枚举、数学公式、多图表格与内链规范，各 Skill 通过软链接共享）
+- **便携导入/导出 Skills（单一实现）**：[`skills/`](skills/)（`aiwiki-import-pdf`、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`）
 
 运行全量离线自动化测试套件（零外部网络依赖）：
 

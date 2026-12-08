@@ -1,7 +1,7 @@
 """Thin FastMCP stdio server for AIWiki.
 
-Exposes 10 core agent-native wiki tools (search, read, links, write, media_put,
-parse_pdf, lint, sync, fuse, weave) and delegates all execution to aiwiki-daemon
+Exposes 9 core agent-native wiki tools (search, read, links, write, media_put,
+lint, sync, fuse, weave) and delegates all execution to aiwiki-daemon
 via ensure_daemon() + daemon_request().
 """
 
@@ -124,19 +124,6 @@ def wiki_media_put(
         "/media/put",
         {"src_path_or_url": src_path_or_url, "bucket": bucket},
     )
-
-
-@server.tool()
-def wiki_parse_pdf(
-    path_or_url: str,
-    bucket: str | None = None,
-    vault_root: str | None = None,
-) -> dict[str, Any]:
-    """Archive a local PDF or PDF URL and extract Markdown text + embedded images."""
-    payload: dict[str, Any] = {"path_or_url": path_or_url}
-    if bucket is not None:
-        payload["bucket"] = bucket
-    return _call_daemon(vault_root, "/parse-pdf", payload)
 
 
 @server.tool()

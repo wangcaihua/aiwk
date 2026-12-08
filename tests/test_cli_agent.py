@@ -7,18 +7,16 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import pymupdf
 import pytest
 from typer.testing import CliRunner
 
 from aiwiki.cli import app
 from aiwiki.daemon import DaemonServer
-from aiwiki.ingest_tools import parse_pdf, put_media, read_markdown, run_lint, write_markdown
+from aiwiki.ingest_tools import put_media, read_markdown, run_lint, write_markdown
 from aiwiki.mcp_server import (
     wiki_links,
     wiki_lint,
     wiki_media_put,
-    wiki_parse_pdf,
     wiki_read,
     wiki_search,
     wiki_sync,
@@ -26,34 +24,6 @@ from aiwiki.mcp_server import (
 )
 
 runner = CliRunner()
-
-
-def _create_sample_pdf(pdf_path: Path) -> Path:
-    """Create a real 2-page PDF with text and an embedded PNG image using PyMuPDF."""
-    doc = pymupdf.open()
-    page1 = doc.new_page()
-    page1.insert_text(
-        (72, 72),
-        "FlashAttention-3: Fast and Accurate Attention with Asynchrony",
-        fontsize=14,
-    )
-    page1.insert_text(
-        (72, 110),
-        "We achieve 75% H100 utilization using warp-specialization and FP8 block quantization.",
-        fontsize=11,
-    )
-    # Create a tiny valid PNG via Pixmap and insert it into page 1
-    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 24, 24), False)
-    pix.clear_with(128)
-    img_bytes = pix.tobytes("png")
-    page1.insert_image(pymupdf.Rect(72, 150, 144, 222), stream=img_bytes)
-
-    page2 = doc.new_page()
-    page2.insert_text((72, 72), "Benchmarks show 1.5x to 2.0x speedup over FlashAttention-2.", fontsize=11)
-
-    doc.save(str(pdf_path))
-    doc.close()
-    return pdf_path
 
 
 # ---------------------------------------------------------------------------
@@ -80,20 +50,6 @@ def test_put_media_local_and_sha256_dedup(tmp_path: Path) -> None:
     assert r2["deduplicated"] is True
     assert r2["rel_path"] == r1["rel_path"]
     assert r2["sha256"] == r1["sha256"]
-
-
-def test_parse_pdf_archives_and_extracts_markdown_and_images(tmp_path: Path) -> None:
-    vault = tmp_path / "vault"
-    (vault / "docs").mkdir(parents=True)
-    pdf_file = _create_sample_pdf(tmp_path / "flashattn3.pdf")
-
-    res = parse_pdf(vault, str(pdf_file), bucket="paper-fa3")
-    assert res["page_count"] == 2
-    assert res["pdf_rel_path"].startswith("attachments/paper-fa3/")
-    assert (vault / "docs" / res["pdf_rel_path"]).is_file()
-    assert "FlashAttention-3" in res["markdown"]
-    assert len(res["images"]) >= 1
-    assert (vault / "docs" / res["images"][0]["rel_path"]).is_file()
 
 
 def test_write_markdown_math_frontmatter_patch_and_table_validation(tmp_path: Path) -> None:
@@ -235,19 +191,19 @@ def live_vault_with_daemon(tmp_path: Path) -> Path:
 
 
 def test_full_agent_cli_json_loop(live_vault_with_daemon: Path, tmp_path: Path) -> None:
-    """End-to-end CLI --json loop: parse-pdf -> write -> sync -> search -> read -> links -> lint."""
+    """End-to-end CLI --json loop: media put -> write -> sync -> search -> read -> links -> lint."""
     vault = live_vault_with_daemon
-    pdf_file = _create_sample_pdf(tmp_path / "fa3.pdf")
+    sample_asset = tmp_path / "fa3.pdf"
+    sample_asset.write_bytes(b"%PDF-1.4\n%FAKE_FA3_ASSET\n")
 
-    # 1. parse-pdf --json
-    r_pdf = runner.invoke(
+    # 1. media put --json
+    r_media = runner.invoke(
         app,
-        ["parse-pdf", str(pdf_file), "--bucket", "paper-fa3", "--json", "-o", str(vault)],
+        ["media", "put", str(sample_asset), "--bucket", "paper-fa3", "--json", "-o", str(vault)],
     )
-    assert r_pdf.exit_code == 0, r_pdf.output
-    pdf_data = json.loads(r_pdf.output)
-    assert pdf_data["page_count"] == 2
-    assert "FlashAttention-3" in pdf_data["markdown"]
+    assert r_media.exit_code == 0, r_media.output
+    media_data = json.loads(r_media.output)
+    assert media_data["rel_path"].startswith("attachments/paper-fa3/")
 
     # 2. write two linked docs via CLI --json
     target_md = "# FlashAttention-3\n\n## Core Idea\n\nWarp specialization and FP8 attention on H100.\n"
@@ -275,7 +231,7 @@ def test_full_agent_cli_json_loop(live_vault_with_daemon: Path, tmp_path: Path) 
     source_md = (
         "# FA3 Paper Import\n\n"
         "## Summary\n\n"
-        f"Archived PDF: [paper](../{pdf_data['pdf_rel_path']}).\n"
+        f"Archived PDF: [paper](../{media_data['rel_path']}).\n"
         "Related topic: [FlashAttention-3](../wiki/topics/flashattention-3.md).\n"
     )
     r_w2 = runner.invoke(
@@ -348,17 +304,13 @@ def test_full_agent_cli_json_loop(live_vault_with_daemon: Path, tmp_path: Path) 
 
 
 def test_thin_mcp_server_delegates_all_tools(live_vault_with_daemon: Path, tmp_path: Path) -> None:
-    """All 8 FastMCP tools delegate cleanly through ensure_daemon + daemon_request."""
+    """Core FastMCP tools delegate cleanly through ensure_daemon + daemon_request (no wiki_parse_pdf)."""
     vault_str = str(live_vault_with_daemon)
-    pdf_file = _create_sample_pdf(tmp_path / "mcp_paper.pdf")
     img_file = tmp_path / "sample.bin"
     img_file.write_bytes(b"hello-media-bytes")
 
     m_put = wiki_media_put(str(img_file), bucket="mcp-test", vault_root=vault_str)
     assert m_put["rel_path"].startswith("attachments/mcp-test/")
-
-    p_res = wiki_parse_pdf(str(pdf_file), bucket="mcp-pdf", vault_root=vault_str)
-    assert p_res["page_count"] == 2
 
     w_res = wiki_write(
         zone="wiki/entities",
@@ -416,8 +368,10 @@ def test_sync_dry_run_explain_human_output_regression(live_vault_with_daemon: Pa
 def test_ingest_tools_edge_cases_and_auditor_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cover URL download, PDF fallback, fenced headings, lint schema/wikilink/self-link/UTC/LLM."""
+    """Cover URL download, fenced headings, lint schema/wikilink/self-link/UTC/LLM."""
     from aiwiki import ingest_tools
+
+    assert not hasattr(ingest_tools, "parse_pdf")
 
     vault = tmp_path / "vault_ing"
     (vault / "docs" / "wiki" / "topics").mkdir(parents=True)
@@ -457,15 +411,6 @@ def test_ingest_tools_edge_cases_and_auditor_regressions(
         )
         r = put_media(vault, "https://example.com/asset", bucket="http-dl")
         assert r["rel_path"].endswith(expected_ext)
-
-    # parse_pdf default bucket=None + pymupdf4llm fallback to pymupdf page text
-    pdf_file = _create_sample_pdf(tmp_path / "fallback_paper.pdf")
-    import pymupdf4llm
-
-    monkeypatch.setattr(pymupdf4llm, "to_markdown", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    p_res = parse_pdf(vault, str(pdf_file), bucket=None)
-    assert p_res["bucket"] == "fallback_paper"
-    assert "Page 1" in p_res["markdown"]
 
     # write_markdown validation errors & fenced code heading exclusion (Auditor #4)
     with pytest.raises(ValueError, match="Invalid zone"):
@@ -597,19 +542,6 @@ def test_ingest_tools_edge_cases_and_auditor_regressions(
     sem_rev = run_lint(vault, semantic=True, llm_fn=lambda ctx: {"contradiction": False})
     assert any(s["upstream_path"] == "notes/nozone.md" for s in sem_rev["semantic"]["stale_pages"])
 
-    # - parse_pdf URL bucket derivation when bucket=None
-    def fake_put_media(vr: Path, src: str, bucket: str) -> dict[str, Any]:
-        (vr / "docs" / "attachments" / bucket).mkdir(parents=True, exist_ok=True)
-        return {
-            "rel_path": f"attachments/{bucket}/paper.pdf",
-            "abs_path": str(pdf_file),
-            "sha256": "abc123",
-        }
-
-    monkeypatch.setattr(ingest_tools, "put_media", fake_put_media)
-    p_url = parse_pdf(vault, "https://arxiv.org/pdf/2407.08608.pdf", bucket=None)
-    assert p_url["bucket"] == "2407.08608"
-
 
 def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     live_vault_with_daemon: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -618,7 +550,6 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     from aiwiki import cli as cli_mod
 
     vault = live_vault_with_daemon
-    pdf_file = _create_sample_pdf(tmp_path / "cli_human.pdf")
     img_file = tmp_path / "pic.png"
     img_file.write_bytes(b"\x89PNG\r\n\x1a\nHUMAN_CLI")
 
@@ -627,10 +558,6 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     assert r_m1.exit_code == 0, r_m1.output
     r_m2 = runner.invoke(app, ["media", "put", str(img_file), "--bucket", "b1", "-o", str(vault)])
     assert r_m2.exit_code == 0 and "去重复用" in r_m2.output
-
-    # parse-pdf human output
-    r_p = runner.invoke(app, ["parse-pdf", str(pdf_file), "-o", str(vault)])
-    assert r_p.exit_code == 0 and "PDF 解析完成" in r_p.output
 
     # write from --file, stdin, --frontmatter-json, --title, and error cases
     src_md = tmp_path / "draft.md"
@@ -683,15 +610,6 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     r_lint = runner.invoke(app, ["lint", "-o", str(vault)])
     assert r_lint.exit_code == 0 and "Lint 完成" in r_lint.output
 
-    # Decoupled export feishu & import -t mem0 portable reference outputs (zero daemon call)
-    assert runner.invoke(app, ["export", "feishu", "--file", "a.md", "--topic", "t", "-o", str(vault)]).exit_code != 0
-    r_ef = runner.invoke(app, ["export", "feishu", "--file", "docs/a.md", "-o", str(vault)])
-    assert r_ef.exit_code == 0 and "export-feishu.md" in r_ef.output
-    r_ef_ref = runner.invoke(app, ["export", "feishu", "--show-ref", "-o", str(vault)])
-    assert r_ef_ref.exit_code == 0 and len(r_ef_ref.output) > 20
-    r_im_mem0 = runner.invoke(app, ["import", "-t", "mem0", "-o", str(vault)])
-    assert r_im_mem0.exit_code == 0 and "import-mem0.md" in r_im_mem0.output
-
     monkeypatch.setattr(
         cli_mod,
         "_daemon_call",
@@ -739,21 +657,20 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     monkeypatch.setattr(cli_mod, "daemon_logs", lambda o, lines=50: "log line 1")
     assert runner.invoke(app, ["daemon", "logs", "-o", str(vault)]).exit_code == 0
 
-    # MCP optional-argument branches (no section, no frontmatter, no bucket)
+    # MCP optional-argument branches (no section, no frontmatter)
     r_mcp_full = wiki_read("wiki/topics/human-topic.md", vault_root=str(vault))
     assert r_mcp_full["section"] is None
     w_mcp_nofm = wiki_write(zone="notes", slug="mcp-nofm", content="# No FM\n", vault_root=str(vault))
     assert w_mcp_nofm["written"] is True
-    p_mcp_nob = wiki_parse_pdf(str(pdf_file), vault_root=str(vault))
-    assert p_mcp_nob["page_count"] == 2
 
 
 def test_cli_init_serve_and_vault_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover init, snippet helper, serve,vault, and removed legacy commands rejection offline."""
+    """Cover init, snippet helper, serve, vault, and removed commands rejection offline."""
     import subprocess as sp
 
     from aiwiki import builder as builder_mod
     from aiwiki import cli as cli_mod
+    from aiwiki import ingest_tools as ingest_mod
     from aiwiki import mcp_server as mcp_mod
 
     out = tmp_path / "offline_wiki"
@@ -762,11 +679,13 @@ def test_cli_init_serve_and_vault_offline(tmp_path: Path, monkeypatch: pytest.Mo
     r_init = runner.invoke(app, ["init", "--no-daemon", "-o", str(out)])
     assert r_init.exit_code == 0
 
-    # Removed legacy commands must no longer be registered
-    for removed_cmd in ("outline", "sample", "generate", "index", "sync-memory"):
+    # Removed legacy and import/export/parse-pdf commands must no longer be registered
+    for removed_cmd in ("outline", "sample", "generate", "index", "sync-memory", "import", "export", "parse-pdf"):
         assert runner.invoke(app, [removed_cmd]).exit_code != 0
 
-    # MCP server exposes only the 10 pure core tools (no sync_memory / export_feishu)
+    # Core package exposes only the 9 pure MCP tools and no parse_pdf in ingest_tools
+    assert not hasattr(ingest_mod, "parse_pdf")
+    assert not hasattr(mcp_mod, "wiki_parse_pdf")
     assert not hasattr(mcp_mod, "wiki_sync_memory")
     assert not hasattr(mcp_mod, "wiki_export_feishu")
 

@@ -1,4 +1,4 @@
-"""aiwiki 命令行入口：Agent-Native 本地知识库、幂等守护进程、混合检索与便携导入/导出规范。"""
+"""aiwiki 命令行入口：Agent-Native 本地知识库、幂等守护进程与混合检索原语。"""
 
 import json
 import os
@@ -43,12 +43,10 @@ def _make_snippet(text: str, query: str, max_len: int = 160) -> str:
 app = typer.Typer(help="AI wiki 工具：Agent-Native 本地知识库、幂等守护进程、混合检索与 MkDocs 站点。")
 media_app = typer.Typer(help="媒体与附件归档工具。")
 daemon_app = typer.Typer(help="管理 aiwiki-daemon 后台守护进程。")
-export_app = typer.Typer(help="导出知识库页面到外部平台。")
 video_app = typer.Typer(help="视频分镜脚本校验、编译、Remotion 预览与 MP4 渲染。")
 app.add_typer(media_app, name="media")
 app.add_typer(daemon_app, name="daemon")
-app.add_typer(export_app, name="export")
-export_app.add_typer(video_app, name="video")
+app.add_typer(video_app, name="video")
 console = Console()
 
 
@@ -63,12 +61,6 @@ def _default_vault() -> Path:
         if (parent / ".aiwiki").is_dir():
             return parent
     return Path("wiki_out")
-
-
-def _reference_doc_path(direction: str, kind: str) -> Path:
-    """定位便携规范文件 references/<direction>-<kind>.md。"""
-    repo_root = Path(__file__).resolve().parent.parent
-    return repo_root / "references" / f"{direction}-{kind}.md"
 
 
 def _should_auto_start(ctx: typer.Context, no_auto_start: bool = False) -> bool:
@@ -159,149 +151,6 @@ def init(
             f"[green]后台守护进程已就绪：[/green]pid={daemon_info.get('pid')} "
             f"(watcher={daemon_info.get('watcher_backend', 'unknown')})"
         )
-
-
-@app.command("import")
-def import_cmd(
-    ctx: typer.Context,
-    source_type: str = typer.Option(
-        ...,
-        "--type",
-        "-t",
-        help="导入源类型：pdf / md / web / feishu / mem0",
-    ),
-    source: str | None = typer.Argument(
-        None, help="本地文件路径或 URL（mem0 或 --show-ref 时可省略）"
-    ),
-    slug: str | None = typer.Option(None, "--slug", "-s", help="目标文档 slug（默认自动推导）"),
-    bucket: str | None = typer.Option(None, "--bucket", "-b", help="附件归档子目录（PDF 等适用）"),
-    zone: str = typer.Option("sources", "--zone", "-z", help="落盘分区：sources / notes / wiki"),
-    show_ref: bool = typer.Option(
-        False, "--show-ref", help="打印该源对应的便携 Skill/Reference 规范供任意 Agent 使用"
-    ),
-    dry_run: bool = typer.Option(False, "--dry-run", help="仅预览，不写入文件"),
-    json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
-    no_auto_start: bool = typer.Option(False, "--no-auto-start", help="禁用自动拉起 daemon"),
-    output: Path = typer.Option(
-        ...,
-        "--output",
-        "-o",
-        default_factory=_default_vault,
-        help="Vault 根目录（默认读取 $AIWIKI_VAULT，或向上自动探测 .aiwiki/）",
-    ),
-) -> None:
-    """统一外部源导入入口（Agent 无关：支持确定性导入原语 + 便携 Skill/Reference 规范）。"""
-    kind = source_type.strip().lower()
-    valid_types = ("pdf", "md", "web", "feishu", "mem0")
-    if kind not in valid_types:
-        raise typer.BadParameter(f"-t/--type 仅支持 {' / '.join(valid_types)}")
-
-    if show_ref:
-        ref_path = _reference_doc_path("import", kind)
-        if not ref_path.is_file():
-            raise typer.BadParameter(f"未找到便携规范文件：{ref_path}")
-        text = ref_path.read_text(encoding="utf-8")
-        if json_out:
-            _echo_json({"type": kind, "reference_path": str(ref_path), "content": text})
-        else:
-            typer.echo(text)
-        return
-
-    if kind == "pdf":
-        if not source:
-            raise typer.BadParameter("导入 PDF 必须提供本地路径或 PDF URL。")
-        parsed = _daemon_call(
-            output,
-            "POST",
-            "/parse-pdf",
-            {"path_or_url": source, "bucket": bucket},
-            auto_start=_should_auto_start(ctx, no_auto_start),
-        )
-        if dry_run:
-            if json_out:
-                _echo_json({"dry_run": True, "type": "pdf", "parsed": parsed})
-            else:
-                console.print(
-                    f"[green]PDF 解析预览：[/green]pdf={parsed.get('pdf_path')}, "
-                    f"images={len(parsed.get('images') or [])}"
-                )
-            return
-        from aiwiki.vault_ops import make_slug
-
-        target_slug = slug or make_slug(Path(source.split("?", 1)[0]).stem, default="paper")
-        write_res = _run_daemon_command(
-            ctx,
-            output,
-            "/write",
-            {
-                "zone": zone,
-                "slug": target_slug,
-                "content": parsed.get("markdown", ""),
-                "frontmatter": {
-                    "kind": "paper",
-                    "source_url": source if source.startswith(("http://", "https://")) else None,
-                    "pdf_path": parsed.get("pdf_path"),
-                    "skill": "import-pdf",
-                },
-                "patch": False,
-                "sync": True,
-            },
-            json_out=json_out,
-            no_auto_start=no_auto_start,
-        )
-        if write_res is not None:
-            console.print(
-                f"[green]PDF 导入完成：[/green]{write_res.get('path')} "
-                f"(images={len(parsed.get('images') or [])})"
-            )
-        return
-
-    if kind == "md":
-        if source:
-            src_path = Path(source)
-            if not src_path.is_file():
-                raise typer.BadParameter(f"Markdown 文件不存在：{src_path}")
-            body = src_path.read_text(encoding="utf-8")
-            default_slug = src_path.stem
-        else:
-            body = sys.stdin.read()
-            default_slug = "imported-note"
-        from aiwiki.vault_ops import make_slug
-
-        target_slug = slug or make_slug(default_slug, default="imported-note")
-        if dry_run:
-            payload = {"dry_run": True, "type": "md", "zone": zone, "slug": target_slug}
-            if json_out:
-                _echo_json(payload)
-            else:
-                console.print(f"[green]Markdown 导入预览：[/green]{zone}/{target_slug}.md")
-            return
-        res = _run_daemon_command(
-            ctx,
-            output,
-            "/write",
-            {"zone": zone, "slug": target_slug, "content": body, "patch": False, "sync": True},
-            json_out=json_out,
-            no_auto_start=no_auto_start,
-        )
-        if res is not None:
-            console.print(f"[green]Markdown 导入完成：[/green]{res.get('path')}")
-        return
-
-    # web / feishu / mem0：由外部任意 Agent 配合便携 Reference 规范执行（完全 Agent 无关）
-    ref_path = _reference_doc_path("import", kind)
-    info = {
-        "type": kind,
-        "source": source,
-        "vault": str(output),
-        "reference_path": str(ref_path),
-        "hint": f"请由任意 Agent/Skill 按 {ref_path} 规范抓取并调用 `aiwiki write --zone {zone}` 入库。",
-    }
-    if json_out:
-        _echo_json(info)
-    else:
-        console.print(f"[cyan]导入规范 ({kind})：[/cyan]{ref_path}")
-        console.print(info["hint"])
 
 
 @app.command()
@@ -794,74 +643,6 @@ def lint(
             console.print(ct_table)
 
 
-@export_app.command("ref")
-def export_ref_cmd(
-    target_type: str = typer.Argument(..., help="导出目标类型：feishu / video"),
-    json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
-) -> None:
-    """打印对应导出目标的便携 Skill/Reference 规范（供任意 Agent/Harness 读取）。"""
-    kind = target_type.strip().lower()
-    ref_path = _reference_doc_path("export", kind)
-    if not ref_path.is_file():
-        raise typer.BadParameter(f"未找到导出规范文件：{ref_path}")
-    text = ref_path.read_text(encoding="utf-8")
-    if json_out:
-        _echo_json({"type": kind, "reference_path": str(ref_path), "content": text})
-    else:
-        typer.echo(text)
-
-
-@export_app.command("feishu")
-def export_feishu_cmd(
-    file: str | None = typer.Option(None, "--file", "-f", help="要导出的单篇 Markdown 文件路径（相对 vault 或 docs/）"),
-    topic: str | None = typer.Option(None, "--topic", "-t", help="按主题检索 wiki/ 并综合导出飞书文档"),
-    top_k: int = typer.Option(5, "--top-k", "-k", min=1, max=20, help="按主题导出时检索的相关 wiki 页数量"),
-    folder_token: str | None = typer.Option(None, "--folder-token", help="目标飞书云空间文件夹 token"),
-    show_ref: bool = typer.Option(
-        False, "--show-ref", help="打印飞书导出的便携 Skill/Reference 规范全文供任意 Agent 使用"
-    ),
-    dry_run: bool = typer.Option(False, "--dry-run", help="仅输出导出规范与参数提示"),
-    json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
-    output: Path = typer.Option(
-        ...,
-        "--output",
-        "-o",
-        default_factory=_default_vault,
-        help="Vault 根目录（默认读取 $AIWIKI_VAULT，或向上自动探测 .aiwiki/）",
-    ),
-) -> None:
-    """飞书文档便携导出入口（Agent 无关：返回/打印 references/export-feishu.md 规范）。"""
-    if file and topic:
-        raise typer.BadParameter("请勿同时指定 --file 与 --topic。")
-    ref_path = _reference_doc_path("export", "feishu")
-    if not ref_path.is_file():
-        raise typer.BadParameter(f"未找到导出规范文件：{ref_path}")
-    if show_ref:
-        text = ref_path.read_text(encoding="utf-8")
-        if json_out:
-            _echo_json({"type": "feishu", "reference_path": str(ref_path), "content": text})
-        else:
-            typer.echo(text)
-        return
-
-    info = {
-        "type": "feishu",
-        "file": file,
-        "topic": topic,
-        "top_k": top_k,
-        "folder_token": folder_token,
-        "dry_run": dry_run,
-        "vault": str(output),
-        "reference_path": str(ref_path),
-        "hint": f"请由任意 Agent/Skill 按 {ref_path} 规范导出飞书文档并回写 feishu_doc_token。",
-    }
-    if json_out:
-        _echo_json(info)
-    else:
-        console.print(f"[cyan]导出规范 (feishu)：[/cyan]{ref_path}")
-        console.print(info["hint"])
-
-
 def _video_renderer_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "video-renderer"
 
@@ -1196,34 +977,6 @@ def media_put(
         return
     dedup_tag = " (去重复用)" if res.get("deduplicated") else ""
     console.print(f"[green]已归档{dedup_tag}：[/green]{res.get('rel_path')}")
-
-
-@app.command("parse-pdf")
-def parse_pdf_cmd(
-    ctx: typer.Context,
-    path_or_url: str = typer.Argument(..., help="本地 PDF 路径或 PDF URL"),
-    bucket: str | None = typer.Option(None, "--bucket", "-b", help="归档子目录名（默认从文件名派生）"),
-    json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
-    no_auto_start: bool = typer.Option(False, "--no-auto-start", help="禁用自动拉起 daemon"),
-    output: Path = typer.Option(
-        ...,
-        "--output",
-        "-o",
-        default_factory=_default_vault,
-        help="Vault 根目录（默认读取 $AIWIKI_VAULT，或向上自动探测 .aiwiki/）",
-    ),
-) -> None:
-    """归档本地 PDF 或 PDF URL，提取 Markdown 正文与内嵌图片清单。"""
-    payload: dict[str, Any] = {"path_or_url": path_or_url}
-    if bucket is not None:
-        payload["bucket"] = bucket
-    res = _run_daemon_command(ctx, output, "/parse-pdf", payload, json_out=json_out, no_auto_start=no_auto_start)
-    if res is None:
-        return
-    console.print(
-        f"[green]PDF 解析完成：[/green]{res.get('pdf_rel_path')} "
-        f"(pages={res.get('page_count', 0)}, images={len(res.get('images', []))})"
-    )
 
 
 @daemon_app.command("status")

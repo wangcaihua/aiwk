@@ -12,8 +12,9 @@
 1. **Obsidian 中的 Markdown 是唯一的数据存储（Single Source of Truth）**：
    - 所有知识、笔记、外部导入、专题页与细粒度词条页最终都以纯文本 Markdown 落在 Vault 中；
    - 其他一切数据（SQLite 状态与图谱表、Qdrant 向量与 BM25 索引、MkDocs 静态站）均为纯衍生数据（Derived Data），任意时刻清空均可从 Markdown 100% 无损重建。
-2. **Import / Export 与 Agent / Harness 彻底解耦**：
-   - 每种外部源/目标（飞书、PDF、网页、记忆库等）对应一份便携的 Skill / Reference，系统本身不绑定任何特定 Agent 运行时，只提供**统一 Markdown 规范（Spec）+ 确定性原子工具（CLI / 薄 MCP）+ 校验器（Lint）**。
+2. **Import / Export 全部收敛于 `skills/` 单一实现，与核心彻底解耦**：
+   - 每种外部源/导出目标（PDF、飞书、网页、记忆库、视频）严格只在 `skills/` 目录保留一份便携 Agent Skill 实现（通过软链接共享 `specs/markdown-spec.md`，单一实现、零重复）；
+   - 核心 `aiwiki` 包不绑定任何特定 Agent 运行时或外部源解析依赖，只提供**统一 Markdown 规范（Spec）+ 确定性原子工具（核心 CLI / 9 工具薄 MCP）+ 校验器（Lint）**。
 3. **三大核心能力（高内聚、Markdown 原生、拒绝过度复杂）**：
    - **Core #1 — 智能数据一致性维护引擎**：围绕 Markdown 的 **CRUD（增/改/删/重命名）**，通过四级过滤漏斗精准区分「同义变更」与「异动变更」，执行差异化索引更新、图谱边增删自愈与人工编辑保护。
    - **Core #2 — 知识抽取、Wiki 生成与细粒度词条织网引擎**：从各类输入源（手写笔记、PDF/飞书/网页导入等）持续抽取高价值信息，增量生成/融合专题页（`wiki/topics/`），并通过**工业级五阶段词条流水线**（证据锚定抽取 → 收录门控 → 混合实体消歧 → 上下文感知线性时间织网 → 生命周期维护）构建致密的细粒度词条网络（`wiki/entities/`）。
@@ -72,14 +73,14 @@ flowchart TB
 ├── envcfg.py                    # 兼容重导出垫片（核心配置位于 aiwiki/config.py）
 ├── pytest.ini / .coveragerc     # 测试与覆盖率配置
 ├── specs/
-│   └── markdown-spec.md         # 统一 Markdown 格式契约
-├── references/                  # 便携外部源规范（与 Agent Runtime 解耦）
-│   ├── import-feishu.md
-│   ├── import-pdf.md
-│   ├── import-web.md
-│   ├── import-mem0.md
-│   ├── export-feishu.md
-│   └── export-video.md
+│   └── markdown-spec.md         # 统一 Markdown 格式契约（各 Skill 通过软链接共享）
+├── skills/                      # 便携 Import/Export Skills 单一实现（软链至 ~/.agents/skills/ 或 ~/.claude/skills/）
+│   ├── aiwiki-import-pdf/       # PDF 深度精读 Skill（含 scripts/parse_pdf.py）
+│   ├── aiwiki-import-feishu/    # 飞书云文档导入 Skill
+│   ├── aiwiki-import-web/       # 网页抓取导入 Skill
+│   ├── aiwiki-import-mem0/      # Mem0 记忆库导入 Skill
+│   ├── aiwiki-export-feishu/    # 飞书文档导出 Skill
+│   └── aiwiki-export-video/     # 视频分镜导出 Skill
 ├── aiwiki/
 │   ├── __init__.py / __main__.py
 │   ├── config.py / llm.py / embeddings.py # 基础模型与嵌入原语（支持离线 hash/echo 模式）
@@ -88,10 +89,10 @@ flowchart TB
 │   ├── diff_engine.py / sync_engine.py   # Core #1: 四级变更分类与快轨 CRUD 同步
 │   ├── slow_track.py / weaver.py         # Core #2: 专题页融合 + 工业级词条构建与自动织网
 │   ├── search_index.py                   # Core #3: 本地 Qdrant Dense + BM25 混合检索引擎
-│   ├── ingest_tools.py / video_export.py # 确定性读写/媒体/PDF解析/Lint 与视频分镜编译原语
+│   ├── ingest_tools.py / video_export.py # 确定性读写/媒体/Lint 与视频分镜编译原语
 │   ├── builder.py                        # Vault 脚手架与 MkDocs 装配
 │   ├── daemon/                           # 幂等后台守护进程（client/server/service/watcher）
-│   ├── cli.py / mcp_server.py            # CLI 与 10 工具薄封装 MCP 入口
+│   ├── cli.py / mcp_server.py            # 核心 CLI 与 9 工具薄封装 MCP 入口
 └── tests/                                # 单元测试 + tests/e2e/ 端到端套件
 ```
 
@@ -298,8 +299,8 @@ flowchart LR
 
 为保证数据持续自动维护并彻底避免本地 Qdrant 单进程排他文件锁冲突，所有读写检索与后台调度统一收口至单一常驻进程 `aiwiki-daemon`：
 - **全命令前置检查（`ensure_daemon`）**：探测 `.aiwiki/daemon.sock` 的 `GET /health`（200ms 超时）；未运行或残留僵尸 socket 时，通过 `.aiwiki/daemon.lock`（`fcntl.flock` 排他锁）+ 双检 `/health` + `setsid` 脱离终端拉起，并发多调用严格幂等仅起 1 个实例；
-- **非阻塞读取与健康检查**：`/health`、`search`、`read`、`links` 等只读请求不争抢 `_write_lock`，避免长耗时 `fuse`/`weave`/`parse-pdf` 阻塞并发检索与探活；
-- **后台调度**：Watchdog 实时监听 `docs/`（无依赖时自动降级轮询）→ 快轨防抖（20s）→ 慢轨批处理（15min）；所有第三方源（飞书、网页、mem0 等）与 Daemon/MCP 彻底解耦，按便携 Skill/Reference 规范按需编排。
+- **非阻塞读取与健康检查**：`/health`、`search`、`read`、`links`、`media_put` 不争抢 `_write_lock`，避免长耗时 `fuse`/`weave`/`sync` 阻塞并发检索与探活；
+- **后台调度**：Watchdog 实时监听 `docs/`（无依赖时自动降级轮询）→ 快轨防抖（20s）→ 慢轨批处理（15min）；所有外部源导入/导出（PDF、飞书、网页、mem0、视频）与 Daemon/MCP 彻底解耦，收敛为 `skills/` 下的单一便携 Skill 实现。
 
 ---
 
@@ -307,16 +308,17 @@ flowchart LR
 
 通过 `pyproject.toml` 安装后直接提供 `aiwiki` 与 `aiwiki-mcp` 命令；Vault 路径默认按 `-o/--output` > `$AIWIKI_VAULT` > `$AIWIKI_VAULT_ROOT` > 向上自动探测 `.aiwiki/` 解析，无需每次传 `-o`。
 
-### 8.1 四大主入口（Agent 无关）
-- **初始化**：`aiwiki init [-o <vault>] [--no-daemon]`（初始化目录、Obsidian 四色图谱/CSS、Git 并默认自动拉起后台 `aiwiki-daemon`）
-- **统一导入**：`aiwiki import -t <pdf|md|web|feishu|mem0> [source] [--zone] [--slug] [--bucket] [--show-ref] [--json]`（`pdf`/`md` 内置确定性管线；`web`/`feishu`/`mem0` 及 `--show-ref` 输出便携 Skill/Reference 规范给任意 Agent 配合 `aiwiki write` 入库）
-- **统一导出**：`aiwiki export feishu [--show-ref] [--json]`、`aiwiki export ref <feishu|video>`、`aiwiki export video <lint|compile|preview|render>`（飞书导出已与 Daemon 解耦，作为便携 Skill/Reference 入口由任意 Agent 执行）
-- **搜索与读取**：`aiwiki search`、`aiwiki read`、`aiwiki links`（及对应 `aiwiki-mcp` 10 个纯核心工具 `wiki_search` / `wiki_read` / `wiki_links` / `wiki_write` / `wiki_media_put` / `wiki_parse_pdf` / `wiki_lint` / `wiki_sync` / `wiki_fuse` / `wiki_weave`）
+### 8.1 核心 CLI 原语与 MCP 接口（零 Import/Export 冗余）
+- **初始化与阅读**：`aiwiki init [-o <vault>] [--no-daemon]`、`aiwiki vault`、`aiwiki serve`
+- **检索与图谱**：`aiwiki search`、`aiwiki read`、`aiwiki links`
+- **写入与媒体原语**：`aiwiki write`、`aiwiki media put`（供 `skills/` 中所有导入/导出 Skill 编排调用）
+- **一致性与知识沉淀**：`aiwiki sync`、`aiwiki fuse`、`aiwiki weave`、`aiwiki lint [--fix-links] [--semantic]`
+- **视频分镜编译与渲染**：`aiwiki video <lint|compile|preview|render>`（供 `skills/aiwiki-export-video` 调用）
+- **守护进程运维**：`aiwiki daemon <status|start|stop|restart|logs>`
+- **薄封装 MCP（`aiwiki-mcp`）**：暴露 9 个纯核心工具：`wiki_search` / `wiki_read` / `wiki_links` / `wiki_write` / `wiki_media_put` / `wiki_lint` / `wiki_sync` / `wiki_fuse` / `wiki_weave`（纯核心数据原语，不含外部导入/导出）
 
-### 8.2 运维与底层原子原语
-- 守护进程运维：`aiwiki daemon <status|start|stop|restart|logs>`
-- 手动触发构建与一致性：`aiwiki sync`、`aiwiki fuse`、`aiwiki weave`、`aiwiki lint [--fix-links] [--semantic]`
-- 供外部 Skill 编排的原子原语：`aiwiki write`、`aiwiki media put`、`aiwiki parse-pdf`、`aiwiki vault`、`aiwiki serve`
+### 8.2 便携 Import / Export 工作流（`skills/` 单一实现）
+所有外部导入导出统一通过 `ln -s <repo>/skills/* ~/.agents/skills/`（或 `~/.claude/skills/`）安装，涵盖 `aiwiki-import-pdf`（内置 `scripts/parse_pdf.py`，需可选依赖 `.[pdf]`）、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`，全部通过软链接共享 `specs/markdown-spec.md`。
 
 ---
 

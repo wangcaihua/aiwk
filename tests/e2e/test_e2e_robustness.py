@@ -129,8 +129,18 @@ async def _mcp_roundtrip(vault):
         async with ClientSession(read, write) as session:
             await asyncio.wait_for(session.initialize(), timeout=60)
             tools = {t.name for t in (await session.list_tools()).tools}
-            assert len(tools) == 10
-            assert {"wiki_search", "wiki_write", "wiki_read", "wiki_sync", "wiki_lint"} <= tools
+            assert tools == {
+                "wiki_search",
+                "wiki_read",
+                "wiki_links",
+                "wiki_write",
+                "wiki_media_put",
+                "wiki_lint",
+                "wiki_sync",
+                "wiki_fuse",
+                "wiki_weave",
+            }
+            assert "wiki_parse_pdf" not in tools
             assert "wiki_sync_memory" not in tools and "wiki_export_feishu" not in tools
 
             write_res = await asyncio.wait_for(

@@ -15,8 +15,6 @@ dependencies = [
     "qdrant-client",
     "fastembed",
     "jieba",
-    "pymupdf",
-    "pymupdf4llm",
     "openai",
     "mcp",
 ]
@@ -24,6 +22,7 @@ dependencies = [
 [project.optional-dependencies]
 watch = ["watchdog"]
 docs = ["mkdocs", "mkdocs-material"]
+pdf = ["pymupdf", "pymupdf4llm"]
 dev = ["pytest", "pytest-cov"]
 
 [project.scripts]

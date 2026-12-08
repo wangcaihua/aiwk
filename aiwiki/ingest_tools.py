@@ -1,4 +1,4 @@
-"""Deterministic agent-native ingest, PDF parsing, markdown write/read, and lint tools.
+"""Deterministic agent-native ingest, markdown write/read, and lint tools.
 
 Used by aiwiki-daemon, aiwiki CLI, and thin MCP server.
 """
@@ -167,100 +167,7 @@ def put_media(vault_root: Path, src_path_or_url: str, bucket: str) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# 2. parse_pdf
-# ---------------------------------------------------------------------------
-
-
-def parse_pdf(vault_root: Path, path_or_url: str, bucket: str | None = None) -> dict[str, Any]:
-    """Archive a local PDF or PDF URL and extract markdown + embedded images via pymupdf/pymupdf4llm."""
-    import pymupdf
-
-    vault = Path(vault_root).resolve()
-
-    if bucket is None:
-        if _is_url(path_or_url):
-            raw_name = Path(urllib.parse.urlparse(path_or_url).path).stem or "paper"
-        else:
-            raw_name = Path(path_or_url).stem or "paper"
-        bucket = _sanitize_segment(raw_name)
-    else:
-        bucket = _sanitize_segment(bucket)
-
-    archived = put_media(vault, path_or_url, bucket=bucket)
-    pdf_abs = Path(archived["abs_path"])
-    bucket_dir = vault / "docs" / "attachments" / bucket
-
-    # Extract markdown via pymupdf4llm (fallback to pymupdf page text)
-    md_text = ""
-    try:
-        import pymupdf4llm
-
-        md_text = pymupdf4llm.to_markdown(str(pdf_abs))
-    except Exception:
-        md_text = ""
-
-    images: list[dict[str, Any]] = []
-    seen_hashes: set[str] = set()
-    page_count = 0
-    doc_title = ""
-
-    with pymupdf.open(str(pdf_abs)) as doc:
-        page_count = len(doc)
-        doc_title = (doc.metadata or {}).get("title") or pdf_abs.stem
-
-        if not md_text.strip():
-            parts = []
-            for idx, page in enumerate(doc, start=1):
-                txt = page.get_text("text").strip()
-                if txt:
-                    parts.append(f"## Page {idx}\n\n{txt}")
-            md_text = "\n\n".join(parts)
-
-        for page_idx, page in enumerate(doc, start=1):
-            for img_idx, img_info in enumerate(page.get_images(full=True), start=1):
-                xref = img_info[0]
-                try:
-                    extracted = doc.extract_image(xref)
-                except Exception:
-                    continue
-                img_bytes = extracted.get("image")
-                if not img_bytes:
-                    continue
-                img_hash = _sha256_bytes(img_bytes)
-                if img_hash in seen_hashes:
-                    continue
-                seen_hashes.add(img_hash)
-                ext = extracted.get("ext", "png")
-                img_name = f"fig-p{page_idx}-{img_idx}-{img_hash[:8]}.{ext}"
-                img_path = bucket_dir / img_name
-                if not img_path.exists():
-                    img_path.write_bytes(img_bytes)
-                images.append(
-                    {
-                        "page": page_idx,
-                        "rel_path": f"attachments/{bucket}/{img_name}",
-                        "abs_path": str(img_path),
-                        "width": extracted.get("width", 0),
-                        "height": extracted.get("height", 0),
-                        "sha256": img_hash,
-                    }
-                )
-
-    return {
-        "source": path_or_url,
-        "bucket": bucket,
-        "pdf_rel_path": archived["rel_path"],
-        "pdf_abs_path": str(pdf_abs),
-        "pdf_sha256": archived["sha256"],
-        "page_count": page_count,
-        "title": doc_title,
-        "markdown": md_text.strip(),
-        "images": images,
-    }
-
-
-# ---------------------------------------------------------------------------
-# 3. write_markdown & read_markdown
+# 2. write_markdown & read_markdown
 # ---------------------------------------------------------------------------
 
 
@@ -506,7 +413,7 @@ def read_markdown(vault_root: Path, path: str, section: str | None = None) -> di
 
 
 # ---------------------------------------------------------------------------
-# 4. run_lint
+# 3. run_lint
 # ---------------------------------------------------------------------------
 
 
