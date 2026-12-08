@@ -5,6 +5,7 @@
 一条文本，因此这里逐条调用低层 /embeddings/multimodal 接口。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import math
 import os
@@ -70,22 +71,46 @@ def _client() -> OpenAI:
     return OpenAI(base_url=base_url, api_key=api_key)
 
 
-def embed_text(text: str) -> list[float]:
-    """单条文本嵌入，返回维度与 .env 中 EMBED_DIMS 一致的向量。"""
-    if _provider() == "hash":
-        return _hash_embed(text, _effective_dims())
+def _embed_concurrency() -> int:
+    raw = os.getenv("AIWIKI_EMBED_CONCURRENCY", "8").strip()
+    try:
+        return max(1, min(32, int(raw)))
+    except ValueError:
+        return 8
+
+
+def _post_embedding(client: OpenAI, text: str, dims: int) -> list[float]:
     body = {
         "model": embed_model,
         "input": [{"type": "text", "text": text}],
         "instructions": RETRIEVAL_INSTRUCTIONS,
         "encoding_format": "float",
-        "dimensions": _effective_dims(),
+        "dimensions": dims,
     }
-    with _client() as client:
-        response = client.post("/embeddings/multimodal", cast_to=dict, body=body)
+    response = client.post("/embeddings/multimodal", cast_to=dict, body=body)
     return response["data"]["embedding"]
 
 
+def embed_text(text: str) -> list[float]:
+    """单条文本嵌入，返回维度与 .env 中 EMBED_DIMS 一致的向量。"""
+    if _provider() == "hash":
+        return _hash_embed(text, _effective_dims())
+    with _client() as client:
+        return _post_embedding(client, text, _effective_dims())
+
+
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """批量嵌入：端点不支持多文本批处理，按条循环（wiki 切片规模小，成本可控）。"""
-    return [embed_text(text) for text in texts]
+    """批量嵌入：复用单个 HTTP 连接池并用线程池并发请求，显著降低多切片写入延迟。"""
+    if not texts:
+        return []
+    dims = _effective_dims()
+    if _provider() == "hash":
+        return [_hash_embed(text, dims) for text in texts]
+    if len(texts) == 1:
+        return [embed_text(texts[0])]
+    workers = min(_embed_concurrency(), len(texts))
+    with _client() as client:
+        if workers <= 1:
+            return [_post_embedding(client, text, dims) for text in texts]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(lambda t: _post_embedding(client, t, dims), texts))

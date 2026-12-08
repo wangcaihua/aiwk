@@ -16,20 +16,41 @@ Portable, runtime-agnostic skill for importing a Feishu / Lark document (Docx or
 
 Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any available Feishu reader and core `aiwiki` CLI primitives.
 
-## Bundled References
+## Bundled Assets
 
+- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, and deterministically converts XML to compliant `prepared.md` in one shot)
 - Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
 
 ## Prerequisites
 
-- Any Feishu / Lark reader capable of fetching document content, metadata, and embedded media (e.g., `lark-cli`, Feishu MCP/skill such as `lark-doc` / `lark-wiki` / `lark-whiteboard`, or Feishu OpenAPI).
+- Any Feishu / Lark reader capable of fetching document content, metadata, and embedded media (e.g., `lark-cli` with `--as user`, Feishu MCP/skill such as `lark-doc` / `lark-wiki` / `lark-whiteboard`, or Feishu OpenAPI).
 - AIWiki CLI (`aiwiki`) or MCP (`wiki_*`) pointing at the target Vault.
 
 ---
 
-## Workflow
+## Fast-Path Workflow (Recommended, 1-Command Conversion)
+
+Run the bundled deterministic script to fetch the Feishu doc, concurrently download & SHA-256 deduplicate all images/whiteboards, and emit a `markdown-spec.md`-compliant `prepared.md`:
+
+```bash
+python scripts/import_feishu.py <feishu-url-or-token> \
+  --vault <vault_root> \
+  --json
+```
+
+Then optionally search existing `wiki/` pages to add relevant cross-links, write to the Vault, and validate:
+
+```bash
+aiwiki search "<title-or-key-concepts>" --scope wiki --json
+aiwiki write --zone sources --slug <slug-from-json> --file <prepared_md_path> --json
+aiwiki lint --json
+```
+
+---
+
+## Manual Fallback Workflow (Without `lark-cli`)
 
 ### Step 1: Fetch Document & Metadata
 

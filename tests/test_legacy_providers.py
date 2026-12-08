@@ -113,6 +113,29 @@ def test_online_embed_path_with_mock_client(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0]["path"] == "/embeddings/multimodal"
     assert calls[0]["body"]["dimensions"] == 8
 
+    # Batch embed_texts reuses a single client and preserves order concurrently
+    client_created = {"count": 0}
+
+    class BatchFakeClient:
+        def __init__(self):
+            client_created["count"] += 1
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def post(self, path: str, cast_to=None, body=None):
+            txt = body["input"][0]["text"]
+            return {"data": {"embedding": [float(len(txt))] * 8}}
+
+    monkeypatch.setattr(embeddings, "_client", lambda: BatchFakeClient())
+    monkeypatch.setenv("AIWIKI_EMBED_CONCURRENCY", "4")
+    batch_res = embeddings.embed_texts(["a", "bb", "ccc", "dddd", "eeeee"])
+    assert batch_res == [[1.0] * 8, [2.0] * 8, [3.0] * 8, [4.0] * 8, [5.0] * 8]
+    assert client_created["count"] == 1
+
 
 # ---------------------------------------------------------------------------
 # aiwiki.llm
