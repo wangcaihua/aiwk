@@ -19,7 +19,7 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) w
 ## Bundled Assets
 
 - Parser script: `scripts/parse_pdf.py` (standalone CLI; archives PDF, strips trailing References/Appendix/Acknowledgments, extracts filtered figures + nearby captions)
-- Format contract: `references/markdown-spec.md` (symlink to `specs/markdown-spec.md`)
+- Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always read `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, image-table, or link rule.
 

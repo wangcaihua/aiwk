@@ -370,14 +370,15 @@ def test_skill_bundle_structure() -> None:
     assert "references/import-pdf.md" not in skill_md
 
 
-def test_root_references_directory_removed() -> None:
+def test_root_references_and_specs_directories_removed() -> None:
     assert not (REPO_ROOT / "references").exists()
+    assert not (REPO_ROOT / "specs").exists()
 
 
 def test_all_six_skills_structure_frontmatter_and_symlinks() -> None:
     skills_root = REPO_ROOT / "skills"
-    markdown_spec = (REPO_ROOT / "specs" / "markdown-spec.md").resolve()
-    video_spec = (REPO_ROOT / "specs" / "video-script-spec.md").resolve()
+    markdown_spec = (skills_root / "markdown-spec.md").resolve()
+    video_spec = (skills_root / "aiwiki-export-video" / "references" / "video-script-spec.md").resolve()
     assert markdown_spec.is_file()
     assert video_spec.is_file()
 
@@ -394,15 +395,12 @@ def test_all_six_skills_structure_frontmatter_and_symlinks() -> None:
 
         spec_link = skill_dir / "references" / "markdown-spec.md"
         assert spec_link.is_symlink(), f"{spec_link} must be a symlink"
-        assert os.readlink(spec_link) == "../../../specs/markdown-spec.md"
+        assert os.readlink(spec_link) == "../../markdown-spec.md"
         assert spec_link.is_file(), f"Broken symlink: {spec_link}"
         assert spec_link.resolve() == markdown_spec
 
-    video_spec_link = skills_root / "aiwiki-export-video" / "references" / "video-script-spec.md"
-    assert video_spec_link.is_symlink()
-    assert os.readlink(video_spec_link) == "../../../specs/video-script-spec.md"
-    assert video_spec_link.is_file()
-    assert video_spec_link.resolve() == video_spec
+    assert not video_spec.is_symlink()
+    assert video_spec.is_file()
 
 
 def test_skills_do_not_reference_removed_cli_commands() -> None:

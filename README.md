@@ -68,7 +68,7 @@ flowchart LR
 4. **本地 Qdrant 稠密语义 + `jieba` 中文增强 BM25 混合检索**
    内置中英混合分词器（解决中文整句坍缩导致的关键词漏召回，同时完整保留 `FP8`、`FlashAttention-2` 等代码/术语 token），结合稠密向量与 BM25 双路并集准入、自适应 Sigmoid 归一化与 RRF 融合排序（`all` 分区下 `wiki/` 沉淀页默认享 `1.15x` 权威加权）。只读检索与后台写任务锁分离，全程毫秒级非阻塞响应。
 5. **Import / Export 全部收敛于 `skills/` 单一实现，核心零耦合**
-   核心 `aiwiki` 包仅保留纯数据原语与知识引擎（CLI + 9 工具薄 MCP），不耦合任何外部源解析或平台导出逻辑；所有导入/导出工作流（`aiwiki-import-pdf`、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`）全部作为便携 Agent Skill 收敛在 `skills/` 目录中，统一通过软链接共享 [`specs/markdown-spec.md`](specs/markdown-spec.md) 契约，并调用核心原语（`write` / `media put` / `lint` / `video`）入库或渲染。
+   核心 `aiwiki` 包仅保留纯数据原语与知识引擎（CLI + 9 工具薄 MCP），不耦合任何外部源解析或平台导出逻辑；所有导入/导出工作流（`aiwiki-import-pdf`、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`）全部作为便携 Agent Skill 收敛在 `skills/` 目录中，统一通过软链接共享 [`skills/markdown-spec.md`](skills/markdown-spec.md) 契约，并调用核心原语（`write` / `media put` / `lint` / `video`）入库或渲染。
 
 ---
 
@@ -249,7 +249,7 @@ aiwiki write --zone sources --slug flash-attn-notes --file ./my-draft.md --json
 aiwiki media put ./arch-diagram.png --bucket flash-attn --json
 
 # 安装全部便携 Import/Export Skills（软链到 ~/.agents/skills/ 或 ~/.claude/skills/）
-ln -s "$(pwd)"/skills/* ~/.agents/skills/
+ln -s "$(pwd)"/skills/aiwiki-* ~/.agents/skills/
 ```
 
 ### Step 3：混合检索、H2 章节精读与图谱邻域展开
@@ -349,7 +349,7 @@ AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Se
 
 ### 2. 安装与使用便携 Import / Export Skills（`skills/` 单一实现）
 
-所有外部导入与导出能力严格只有**一份实现**，统一存放在仓库 [`skills/`](skills/) 目录中，各 Skill 通过软链接共享根目录的 [`specs/markdown-spec.md`](specs/markdown-spec.md)：
+所有外部导入与导出能力严格只有**一份实现**，统一存放在仓库 [`skills/`](skills/) 目录中，各 Skill 通过软链接共享唯一的 [`skills/markdown-spec.md`](skills/markdown-spec.md)：
 
 | Skill 目录 | 方向 | 说明 |
 |---|---|---|
@@ -365,11 +365,11 @@ AIWiki 原生面向 AI Agent 设计：核心读写检索通过**薄封装 MCP Se
 ```bash
 # 安装到 Antigravity / Codex / 通用 Agent 目录
 mkdir -p ~/.agents/skills
-ln -s /path/to/mem0/skills/* ~/.agents/skills/
+ln -s /path/to/mem0/skills/aiwiki-* ~/.agents/skills/
 
 # 或安装到 Claude Code 目录
 mkdir -p ~/.claude/skills
-ln -s /path/to/mem0/skills/* ~/.claude/skills/
+ln -s /path/to/mem0/skills/aiwiki-* ~/.claude/skills/
 ```
 
 安装完成后，任意 Agent 只需按对应 Skill 的 `SKILL.md` 指引抓取或编排内容，并调用核心原子原语即可完成高保真入库与校验：
@@ -446,7 +446,7 @@ aiwiki sync --full
 - 混合检索默认语义准入阈值为 `0.35`，在离线哈希嵌入模式（`AIWIKI_EMBED_PROVIDER=hash`）或精确术语检索场景下，可调低阈值（如 `--threshold 0.1`）或切换关键词模式（`-m keyword`）。
 
 #### Q4：如何在 Markdown 中排版并排多张图片，使 Obsidian 和 MkDocs 同时等高美观显示？
-按照 [`specs/markdown-spec.md`](specs/markdown-spec.md) 规范，2~4 张并排图片请使用标准 Markdown 表格（首行放图片，第二行 `:---:` 居中对齐，第三行写图注），切勿在表格内使用 `![alt|500](...)` 或原生 `<img>` 标签：
+按照 [`skills/markdown-spec.md`](skills/markdown-spec.md) 规范，2~4 张并排图片请使用标准 Markdown 表格（首行放图片，第二行 `:---:` 居中对齐，第三行写图注），切勿在表格内使用 `![alt|500](...)` 或原生 `<img>` 标签：
 
 ```markdown
 | ![架构总览](../attachments/demo/fig1.png) | ![吞吐对比](../attachments/demo/fig2.png) |
@@ -461,7 +461,7 @@ aiwiki sync --full
 ## 进阶文档与测试
 
 - **架构设计单一事实源**：[`DESIGN.md`](DESIGN.md)（四级变更分类器、五阶段词条织网算法、SQLite 表结构与守护进程并发模型详解）
-- **统一 Markdown 格式契约**：[`specs/markdown-spec.md`](specs/markdown-spec.md)（Frontmatter 字段枚举、数学公式、多图表格与内链规范，各 Skill 通过软链接共享）
+- **统一 Markdown 格式契约**：[`skills/markdown-spec.md`](skills/markdown-spec.md)（Frontmatter 字段枚举、数学公式、多图表格与内链规范，各 Skill 通过软链接共享）
 - **便携导入/导出 Skills（单一实现）**：[`skills/`](skills/)（`aiwiki-import-pdf`、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`）
 
 运行全量离线自动化测试套件（零外部网络依赖）：

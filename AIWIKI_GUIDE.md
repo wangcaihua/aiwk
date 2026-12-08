@@ -17,7 +17,7 @@ pip install -e ".[watch,docs,pdf]"
 aiwiki --help
 
 # 安装便携 Import/Export Skills（软链到 ~/.agents/skills/ 或 ~/.claude/skills/）
-ln -s /Users/bytedance/code/mem0/skills/* ~/.agents/skills/
+ln -s /Users/bytedance/code/mem0/skills/aiwiki-* ~/.agents/skills/
 ```
 
 ### 1.2 配置 `.env` 与默认 Vault
@@ -77,12 +77,12 @@ aiwiki serve
 
 ### 3.2 便携 Import / Export Skills（`skills/` 单一实现）
 
-全部导入/导出工作流收敛在仓库 `skills/` 目录下，通过软链接共享 `specs/markdown-spec.md`：
+全部导入/导出工作流收敛在仓库 `skills/` 目录下，通过软链接共享 `skills/markdown-spec.md`：
 
 - **导入**：`aiwiki-import-pdf`（内置 `scripts/parse_pdf.py`，需 `pip install -e ".[pdf]"`）、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`
 - **导出**：`aiwiki-export-feishu`、`aiwiki-export-video`
 
-安装方式：`ln -s <repo>/skills/* ~/.agents/skills/`（或 `~/.claude/skills/`）。
+安装方式：`ln -s <repo>/skills/aiwiki-* ~/.agents/skills/`（或 `~/.claude/skills/`）。
 
 ---
 

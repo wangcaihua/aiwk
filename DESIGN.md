@@ -13,7 +13,7 @@
    - 所有知识、笔记、外部导入、专题页与细粒度词条页最终都以纯文本 Markdown 落在 Vault 中；
    - 其他一切数据（SQLite 状态与图谱表、Qdrant 向量与 BM25 索引、MkDocs 静态站）均为纯衍生数据（Derived Data），任意时刻清空均可从 Markdown 100% 无损重建。
 2. **Import / Export 全部收敛于 `skills/` 单一实现，与核心彻底解耦**：
-   - 每种外部源/导出目标（PDF、飞书、网页、记忆库、视频）严格只在 `skills/` 目录保留一份便携 Agent Skill 实现（通过软链接共享 `specs/markdown-spec.md`，单一实现、零重复）；
+   - 每种外部源/导出目标（PDF、飞书、网页、记忆库、视频）严格只在 `skills/` 目录保留一份便携 Agent Skill 实现（通过软链接共享 `skills/markdown-spec.md`，单一实现、零重复）；
    - 核心 `aiwiki` 包不绑定任何特定 Agent 运行时或外部源解析依赖，只提供**统一 Markdown 规范（Spec）+ 确定性原子工具（核心 CLI / 9 工具薄 MCP）+ 校验器（Lint）**。
 3. **三大核心能力（高内聚、Markdown 原生、拒绝过度复杂）**：
    - **Core #1 — 智能数据一致性维护引擎**：围绕 Markdown 的 **CRUD（增/改/删/重命名）**，通过四级过滤漏斗精准区分「同义变更」与「异动变更」，执行差异化索引更新、图谱边增删自愈与人工编辑保护。
@@ -72,9 +72,8 @@ flowchart TB
 ├── AIWIKI_GUIDE.md              # 使用与运维手册
 ├── envcfg.py                    # 兼容重导出垫片（核心配置位于 aiwiki/config.py）
 ├── pytest.ini / .coveragerc     # 测试与覆盖率配置
-├── specs/
-│   └── markdown-spec.md         # 统一 Markdown 格式契约（各 Skill 通过软链接共享）
 ├── skills/                      # 便携 Import/Export Skills 单一实现（软链至 ~/.agents/skills/ 或 ~/.claude/skills/）
+│   ├── markdown-spec.md         # 统一 Markdown 格式契约（各 Skill 通过软链接共享）
 │   ├── aiwiki-import-pdf/       # PDF 深度精读 Skill（含 scripts/parse_pdf.py）
 │   ├── aiwiki-import-feishu/    # 飞书云文档导入 Skill
 │   ├── aiwiki-import-web/       # 网页抓取导入 Skill
@@ -318,7 +317,7 @@ flowchart LR
 - **薄封装 MCP（`aiwiki-mcp`）**：暴露 9 个纯核心工具：`wiki_search` / `wiki_read` / `wiki_links` / `wiki_write` / `wiki_media_put` / `wiki_lint` / `wiki_sync` / `wiki_fuse` / `wiki_weave`（纯核心数据原语，不含外部导入/导出）
 
 ### 8.2 便携 Import / Export 工作流（`skills/` 单一实现）
-所有外部导入导出统一通过 `ln -s <repo>/skills/* ~/.agents/skills/`（或 `~/.claude/skills/`）安装，涵盖 `aiwiki-import-pdf`（内置 `scripts/parse_pdf.py`，需可选依赖 `.[pdf]`）、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`，全部通过软链接共享 `specs/markdown-spec.md`。
+所有外部导入导出统一通过 `ln -s <repo>/skills/aiwiki-* ~/.agents/skills/`（或 `~/.claude/skills/`）安装，涵盖 `aiwiki-import-pdf`（内置 `scripts/parse_pdf.py`，需可选依赖 `.[pdf]`）、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`、`aiwiki-export-feishu`、`aiwiki-export-video`，全部通过软链接共享 `skills/markdown-spec.md`。
 
 ---
 

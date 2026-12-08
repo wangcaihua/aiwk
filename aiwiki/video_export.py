@@ -1,6 +1,6 @@
 """AIWiki Stage 1.5 Video Export: Storyboard parser, deterministic linter, and compiler.
 
-Implements the contract defined in ``specs/video-script-spec.md``:
+Implements the contract defined in ``skills/aiwiki-export-video/references/video-script-spec.md``:
 - ``parse_video_script``: Parse Markdown storyboard into structured dataclasses.
 - ``lint_video_script``: Enforce all 7 deterministic checks in Section 9.
 - ``compile_video_script``: Generate TTS (hash-cached), AI images, Playwright keyframe

@@ -18,7 +18,7 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) u
 
 ## Bundled References
 
-- Format contract: `references/markdown-spec.md` (symlink to `specs/markdown-spec.md`)
+- Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
 

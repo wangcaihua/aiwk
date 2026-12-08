@@ -17,8 +17,8 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode).
 
 ## Bundled References
 
-- Storyboard & keyframe contract: `references/video-script-spec.md` (symlink to `specs/video-script-spec.md`)
-- Vault Markdown conventions: `references/markdown-spec.md` (symlink to `specs/markdown-spec.md`)
+- Storyboard & keyframe contract: `references/video-script-spec.md`
+- Vault Markdown conventions: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/video-script-spec.md` for exact frontmatter fields, scene layouts, `window.setBeat` requirements, and beat cue syntax.
 

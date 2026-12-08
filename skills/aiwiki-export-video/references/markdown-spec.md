@@ -1,1 +1,1 @@
-../../../specs/markdown-spec.md
+../../markdown-spec.md
