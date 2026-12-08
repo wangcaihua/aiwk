@@ -99,8 +99,6 @@ def test_unified_import_and_export_ref(
             return {"pdf_path": "./attachments/p/a.pdf", "markdown": "# Paper\n", "images": []}
         if endpoint == "/write":
             return {"path": "sources/a.md"}
-        if endpoint == "/sync-memory":
-            return {"new_memories": 2, "created_entities": ["e1"], "updated_entities": []}
         return {}
 
     monkeypatch.setattr(cli_mod, "_daemon_call", fake_daemon_call)
@@ -120,11 +118,27 @@ def test_unified_import_and_export_ref(
     assert calls[0][0] == "/write"
     assert calls[0][1]["zone"] == "notes"
 
-    # import -t mem0 delegates to /sync-memory
+    # import -t mem0 returns Agent-agnostic reference pointer without calling daemon
     calls.clear()
     mem_res = runner.invoke(cli_mod.app, ["import", "-t", "mem0", "--dry-run", "--json"])
     assert mem_res.exit_code == 0, mem_res.stdout
-    assert calls == [("/sync-memory", {"dry_run": True})]
+    assert calls == []
+    assert "import-mem0.md" in json.loads(mem_res.stdout)["reference_path"]
+
+    mem_show = runner.invoke(cli_mod.app, ["import", "-t", "mem0", "--show-ref", "--json"])
+    assert mem_show.exit_code == 0, mem_show.stdout
+    assert "import-mem0.md" in json.loads(mem_show.stdout)["reference_path"]
+    assert len(json.loads(mem_show.stdout)["content"]) > 20
+
+    # export feishu acts as Agent-agnostic reference entrypoint without calling daemon
+    feishu_exp = runner.invoke(cli_mod.app, ["export", "feishu", "--file", "docs/a.md", "--json"])
+    assert feishu_exp.exit_code == 0, feishu_exp.stdout
+    assert calls == []
+    assert "export-feishu.md" in json.loads(feishu_exp.stdout)["reference_path"]
+
+    feishu_show = runner.invoke(cli_mod.app, ["export", "feishu", "--show-ref", "--json"])
+    assert feishu_show.exit_code == 0, feishu_show.stdout
+    assert len(json.loads(feishu_show.stdout)["content"]) > 20
 
     # import -t web returns Agent-agnostic reference pointer
     web_res = runner.invoke(cli_mod.app, ["import", "-t", "web", "https://example.com", "--json"])

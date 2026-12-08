@@ -1,6 +1,6 @@
 """方舟多模态文本嵌入封装。
 
-与 test_openai.py / memory_client.py 使用同一套模型和端点配置（envcfg）。
+使用 aiwiki.config 中的模型与端点配置。
 方舟 multimodal embedding 不支持标准 OpenAI /embeddings，且单次调用只处理
 一条文本，因此这里逐条调用低层 /embeddings/multimodal 接口。
 """
@@ -12,7 +12,7 @@ import re
 
 from openai import OpenAI
 
-from envcfg import api_key, base_url, embed_dims, embed_model
+from aiwiki.config import api_key, base_url, embed_dims, embed_model
 
 RETRIEVAL_INSTRUCTIONS = (
     "Target_modality: text.\n"

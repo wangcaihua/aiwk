@@ -88,6 +88,7 @@ def test_state_db_concurrent_mixed_workload(tmp_path: Path):
                 # 4. Cursor & pending impact updates
                 db.set_cursor(f"cursor-{wid}", str(r))
                 imp_id = db.add_pending_impact("update_t2", base_path, {"round": r})
+                assert db.count_pending_impacts(status=None) >= 1
                 db.update_pending_impact_status(imp_id, "done")
 
                 # 5. Rename then either keep (last round) or delete
@@ -103,6 +104,9 @@ def test_state_db_concurrent_mixed_workload(tmp_path: Path):
             f.result()
 
     assert errors == [], f"Concurrency errors occurred: {errors}"
+    assert db.count_pending_impacts(status="pending") == 0
+    assert db.count_pending_impacts(status="done") == num_workers * rounds
+    assert db.count_pending_impacts(status=None) == num_workers * rounds
 
     # Verify DB structural integrity: no orphan chunks, consistent doc/chunk/cursor counts
     docs = db.list_documents()
@@ -114,17 +118,50 @@ def test_state_db_concurrent_mixed_workload(tmp_path: Path):
         chunks = db.get_chunks(f"wiki/topics/entity-{w}-moved.md")
         assert len(chunks) == 1
 
-    # Direct SQLite check: zero orphan chunks whose doc_path is missing from documents
+    # Direct SQLite check: zero orphan chunks whose doc_path is missing from documents + index exists
     conn = sqlite3.connect(tmp_path / ".aiwiki" / "state.db")
     orphan_chunks = conn.execute(
         "SELECT COUNT(*) FROM chunks c LEFT JOIN documents d ON c.doc_path = d.path WHERE d.path IS NULL"
     ).fetchone()[0]
     fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+    indexes = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
     conn.close()
 
     assert orphan_chunks == 0
     assert fk_violations == []
+    assert "idx_pending_impacts_status" in indexes
 
     # Idempotent close()
     db.close()
     db.close()
+
+
+def test_count_pending_impacts_o1_index_and_matches_list(tmp_path: Path):
+    """count_pending_impacts uses idx_pending_impacts_status and matches list_pending_impacts without JSON parsing."""
+    with StateDB(tmp_path) as db:
+        assert db.count_pending_impacts() == 0
+        assert db.count_pending_impacts(status=None) == 0
+
+        id1 = db.add_pending_impact("create", "notes/a.md", {"blob": "x" * 1024})
+        id2 = db.add_pending_impact("update_t2", "notes/b.md", {"blob": "y" * 1024})
+        db.add_pending_impact("delete", "notes/c.md", "{not-valid-json")
+
+        db.update_pending_impact_status(id1, "done")
+        db.update_pending_impact_status(id2, "skipped")
+
+        assert db.count_pending_impacts("pending") == len(db.list_pending_impacts("pending")) == 1
+        assert db.count_pending_impacts("done") == len(db.list_pending_impacts("done")) == 1
+        assert db.count_pending_impacts("skipped") == len(db.list_pending_impacts("skipped")) == 1
+        assert db.count_pending_impacts(None) == len(db.list_pending_impacts(None)) == 3
+
+        # Verify SQLite query plan uses idx_pending_impacts_status
+        plan_rows = db._conn.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM pending_impacts WHERE status = ?",
+            ("pending",),
+        ).fetchall()
+        plan_detail = " ".join(str(tuple(r)) for r in plan_rows)
+        assert "idx_pending_impacts_status" in plan_detail
+

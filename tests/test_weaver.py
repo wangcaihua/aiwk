@@ -463,4 +463,244 @@ def test_weaver_records_exact_last_ai_sha_and_passes_lint_entity_types(tmp_path:
     db.close()
 
 
+def test_weaver_incremental_cursor_skips_unchanged_reextracts_changed_and_prunes_deleted(
+    tmp_path: Path,
+) -> None:
+    """Second weave() makes 0 extra llm_fn calls on unchanged vault; re-extracts on SHA change or explicit source_paths; prunes deleted files."""
+    import json
+
+    vault = _init_git_vault(tmp_path)
+    docs = vault / "docs"
+    topic_a = docs / "wiki" / "topics" / "kv.md"
+    note_b = docs / "notes" / "bench.md"
+    topic_a.write_text(
+        "---\ntitle: KV Cache\nzone: wiki\nkind: topic\n---\n\n"
+        "# KV Cache\n\n## Paging\n\nPagedAttention manages KV blocks efficiently.\n",
+        encoding="utf-8",
+    )
+    note_b.write_text(
+        "# Bench Note\n\n## Throughput\n\nRadixAttention reuses prefix KV blocks across requests.\n",
+        encoding="utf-8",
+    )
+
+    db = StateDB(vault)
+    llm_calls: list[str] = []
+
+    def tracking_llm(task: dict[str, Any]) -> dict[str, Any]:
+        src = str(task["source_path"])
+        llm_calls.append(src)
+        body = str(task["content"])
+        out: list[dict[str, Any]] = []
+        if "PagedAttention" in body:
+            out.append(
+                {
+                    "title": "PagedAttention",
+                    "entity_type": "method",
+                    "summary": "Block-paged KV cache manager.",
+                    "key_points": ["Eliminates external fragmentation."],
+                    "evidence_quote": "PagedAttention manages KV blocks efficiently.",
+                }
+            )
+        if "RadixAttention" in body:
+            out.append(
+                {
+                    "title": "RadixAttention",
+                    "entity_type": "method",
+                    "summary": "Radix-tree KV prefix reuse.",
+                    "key_points": ["Shares prefix blocks across requests."],
+                    "evidence_quote": "RadixAttention reuses prefix KV blocks",
+                }
+            )
+        if "ChunkedPrefill" in body:
+            out.append(
+                {
+                    "title": "ChunkedPrefill",
+                    "entity_type": "method",
+                    "summary": "Splits long prefill into bounded token chunks.",
+                    "key_points": ["Reduces decode ITL spikes."],
+                    "evidence_quote": "ChunkedPrefill splits long prompts",
+                }
+            )
+        return {"entries": out}
+
+    weaver = WikiWeaver(vault, db, llm_fn=tracking_llm)
+
+    # dry_run=True must NOT persist cursor
+    weaver.weave(dry_run=True)
+    assert db.get_cursor("weaver_extracted_shas") is None
+    llm_calls.clear()
+
+    # 1st real weave(): extracts both docs (and auto-links wiki/topics/kv.md, updating its cursor SHA!)
+    res1 = weaver.weave()
+    assert set(llm_calls) == {"wiki/topics/kv.md", "notes/bench.md"}
+    assert len(llm_calls) == 2
+    assert "wiki/entities/pagedattention.md" in res1["created_entities"]
+    assert "wiki/entities/radixattention.md" in res1["created_entities"]
+    assert "wiki/topics/kv.md" in res1["autolinked_files"]
+
+    # 2nd weave() with NO edits: 0 extra llm_fn calls!
+    llm_calls.clear()
+    res2 = weaver.weave()
+    assert llm_calls == []
+    assert res2["skipped_sources"] == 2
+
+    # Edit ONLY notes/bench.md -> 3rd weave() calls llm_fn ONLY on notes/bench.md (1 call)
+    note_b.write_text(
+        note_b.read_text(encoding="utf-8")
+        + "\n## Scheduling\n\nChunkedPrefill splits long prompts to stabilize decode latency.\n",
+        encoding="utf-8",
+    )
+    llm_calls.clear()
+    res3 = weaver.weave()
+    assert llm_calls == ["notes/bench.md"]
+    assert "wiki/entities/chunkedprefill.md" in res3["created_entities"]
+
+    # Explicit source_paths=[...] forces re-extraction even when file SHA matches cursor
+    llm_calls.clear()
+    weaver.weave(source_paths=["wiki/topics/kv.md"])
+    assert llm_calls == ["wiki/topics/kv.md"]
+
+    # Deleting notes/bench.md prunes it from weaver_extracted_shas on next weave()
+    note_b.unlink()
+    llm_calls.clear()
+    weaver.weave()
+    assert llm_calls == []
+    cursor_map = json.loads(db.get_cursor("weaver_extracted_shas") or "{}")
+    assert "notes/bench.md" not in cursor_map
+    assert "wiki/topics/kv.md" in cursor_map
+    db.close()
+
+
+def test_weaver_drops_hallucinated_quotes_blacklisted_terms_and_windows_long_h2_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WikiWeaver rejects generic blacklisted titles and hallucinated evidence_quote, and windows >6000-char multi-H2 docs without losing trailing sections."""
+    import aiwiki.llm as aiwiki_llm
+
+    vault = _init_git_vault(tmp_path)
+    docs = vault / "docs"
+
+    # Build a >8500-char multi-H2 document where EagleSpeculator lives ONLY in the trailing H2 section (>7000 chars in)
+    sec1_body = "FlashAttention-3 uses warp-specialization and ping-pong scheduling on Hopper GPUs. " * 38
+    sec2_body = "DeepEP provides high-throughput MoE all-to-all dispatch and combine kernels over NVLink. " * 38
+    sec3_body = (
+        "EagleSpeculator predicts draft tokens from penultimate hidden states with tree verification. "
+        + ("Tree attention verifies multiple speculative branches in a single forward pass. " * 25)
+    )
+    long_md = (
+        "---\ntitle: Long Inference Report\nzone: wiki\nkind: topic\n---\n\n"
+        "# Long Inference Report\n\n"
+        f"## Section 1 Attention Kernels\n\n{sec1_body}\n\n"
+        f"## Section 2 Expert Parallelism\n\n{sec2_body}\n\n"
+        f"## Section 3 Speculative Decoding\n\n{sec3_body}\n"
+    )
+    assert len(long_md) > 8500
+    assert long_md.index("EagleSpeculator") > 6200
+
+    long_doc = docs / "wiki" / "topics" / "long-report.md"
+    long_doc.write_text(long_md, encoding="utf-8")
+
+    db = StateDB(vault)
+    seen_prompts: list[tuple[str, str]] = []
+
+    def fake_chat_json(system: str, user: str, temperature: float = 0.1) -> dict[str, Any]:
+        seen_prompts.append((system, user))
+        assert "evidence_quote" in system
+        # Extract the content portion sent to chat_json and verify each window respects <=6000 budget
+        excerpt = user.split("正文节选：\n", 1)[1]
+        assert len(excerpt) <= 6000
+
+        batch: list[dict[str, Any]] = []
+        if "FlashAttention-3" in excerpt:
+            batch.extend(
+                [
+                    # Generic blacklisted terms (Chinese & English, mixed case) -> MUST be dropped
+                    {
+                        "title": "方法",
+                        "entity_type": "method",
+                        "summary": "泛化章节词。",
+                        "evidence_quote": "FlashAttention-3 uses warp-specialization",
+                    },
+                    {
+                        "title": "Overview",
+                        "entity_type": "concept",
+                        "summary": "Generic overview heading.",
+                        "evidence_quote": "FlashAttention-3 uses warp-specialization",
+                    },
+                    {
+                        "title": "Experiments",
+                        "entity_type": "concept",
+                        "summary": "Generic experiments heading.",
+                        "evidence_quote": "FlashAttention-3 uses warp-specialization",
+                    },
+                    # Hallucinated quote NOT present in source body -> MUST be dropped
+                    {
+                        "title": "QuantumAttentionX",
+                        "entity_type": "method",
+                        "summary": "Hallucinated model.",
+                        "evidence_quote": "QuantumAttentionX runs on superconducting qubits at 4K.",
+                    },
+                    # Valid entity with verbatim evidence_quote (with extra whitespace to test normalization)
+                    {
+                        "title": "FlashAttention-3",
+                        "entity_type": "method",
+                        "aliases": ["FA3", "模型"],  # blacklisted alias "模型" must also be stripped
+                        "summary": "Hopper asynchronous FlashAttention kernel.",
+                        "key_points": ["Uses warp-specialization on Hopper GPUs."],
+                        "evidence_quote": "FlashAttention-3   uses warp-specialization\nand ping-pong scheduling",
+                    },
+                ]
+            )
+        if "EagleSpeculator" in excerpt:
+            batch.append(
+                {
+                    "title": "EagleSpeculator",
+                    "entity_type": "model",
+                    "aliases": ["EAGLE"],
+                    "summary": "Feature-level autoregressive speculative drafter.",
+                    "key_points": ["Predicts draft tokens from penultimate hidden states."],
+                    "evidence_quote": "EagleSpeculator predicts draft tokens from penultimate hidden states",
+                }
+            )
+        return {"entries": batch}
+
+    monkeypatch.setattr(aiwiki_llm, "chat_json", fake_chat_json)
+
+    # Use default _default_extract_llm (llm_fn=None) to exercise full H2 windowing + prompt + quality gates
+    weaver = WikiWeaver(vault, db)
+    res = weaver.weave()
+
+    # Multiple H2 windows were processed without dropping Section 3 (>6200 chars in)
+    assert len(seen_prompts) >= 2
+    assert "wiki/entities/flashattention-3.md" in res["created_entities"]
+    assert "wiki/entities/eaglespeculator.md" in res["created_entities"]
+
+    # Blacklisted generic terms and hallucinated evidence_quote entries were all discarded
+    created_set = set(res["created_entities"])
+    assert not any(
+        bad in p
+        for p in created_set
+        for bad in ("方法", "overview", "experiments", "quantumattentionx")
+    )
+    assert not (docs / "wiki" / "entities" / "quantumattentionx.md").exists()
+    assert not (docs / "wiki" / "entities" / "overview.md").exists()
+
+    # Blacklisted alias "模型" was stripped from FlashAttention-3 aliases
+    fa3_md = (docs / "wiki" / "entities" / "flashattention-3.md").read_text(encoding="utf-8")
+    assert "FA3" in fa3_md
+    assert "- 模型" not in fa3_md
+
+    # Direct _default_extract_llm call with >6000-char content also windows cleanly
+    from aiwiki.weaver import _default_extract_llm
+
+    seen_prompts.clear()
+    direct_out = _default_extract_llm(
+        {"source_path": "wiki/topics/long-report.md", "title": "Long", "content": long_md}
+    )
+    assert len(seen_prompts) >= 2
+    extracted_titles = {e["title"] for e in direct_out["entries"]}
+    assert {"FlashAttention-3", "EagleSpeculator"} <= extracted_titles
+    db.close()
+
+
 

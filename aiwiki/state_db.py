@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS pending_impacts (
     status           TEXT NOT NULL DEFAULT 'pending',
     created_at       TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_impacts_status ON pending_impacts(status);
 """
 
 _ALLOWED_CHUNK_UPDATE_FIELDS = frozenset(
@@ -752,6 +754,18 @@ class StateDB:
                 (event_type, norm_src, detail_json, now),
             )
             return int(cur.lastrowid)
+
+    def count_pending_impacts(self, status: str | None = "pending") -> int:
+        """Return O(1) SQLite count of pending_impacts without loading or parsing detail_json blobs."""
+        with self._lock:
+            if status is None:
+                row = self._conn.execute("SELECT COUNT(*) FROM pending_impacts").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM pending_impacts WHERE status = ?",
+                    (status,),
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
 
     def list_pending_impacts(self, status: str | None = "pending") -> list[dict[str, Any]]:
         with self._lock:

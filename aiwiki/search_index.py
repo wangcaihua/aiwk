@@ -3,11 +3,9 @@
 - 本地 Qdrant 目录：<vault_root>/.aiwiki/qdrant（可用 AIWIKI_QDRANT_PATH 覆盖）
 - 稠密向量：方舟 embedding（或 AIWIKI_EMBED_PROVIDER=hash 离线哈希向量），COSINE
 - 稀疏向量：fastembed 的 Qdrant/bm25 编码器 + ChineseAwareTokenizer（jieba 中文分词），写入命名稀疏槽 "bm25"（IDF modifier）
-- 融合：内置 BM25 sigmoid 归一化与语义+BM25 加分排序，零依赖 mem0
+- 融合：稠密 ∪ BM25 双路并集准入 + BM25 sigmoid 归一化 + RRF 融合排序，零依赖 mem0
 """
 
-import hashlib
-import json
 import logging
 import math
 import os
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import jieba
+from fastembed.sparse.utils.tokenizer import SimpleTokenizer
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -31,10 +30,13 @@ from qdrant_client.models import (
     VectorParams,
     models,
 )
-from fastembed.sparse.utils.tokenizer import SimpleTokenizer
 
 from aiwiki.embeddings import embed_text, embed_texts
-from envcfg import embed_dims
+
+try:
+    from aiwiki.config import embed_dims
+except ImportError:
+    from envcfg import embed_dims
 
 jieba.setLogLevel(logging.WARNING)  # 静音 jieba 前缀词典加载日志
 
@@ -43,13 +45,10 @@ QDRANT_PATH = os.getenv(
     "AIWIKI_QDRANT_PATH", str(Path.cwd() / ".aiwiki" / "qdrant")
 )
 COLLECTION_NAME = "aiwiki_wiki"
-MANIFEST_FILENAME = ".search_index.json"
 
-# 点 ID 的确定性命名空间：同一 slug+chunk 重索引时原地替换
-POINT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "aiwiki.wiki.search")
-
-# 与 mem0 保持一致的语义分阈值与过取倍数
 DEFAULT_THRESHOLD = 0.1
+BM25_ADMISSION_FLOOR = 0.35
+RRF_K = 60
 WIKI_SCOPE_BOOST = 1.15
 VALID_SCOPES = frozenset({"all", "wiki", "notes", "sources"})
 
@@ -76,7 +75,7 @@ class ChineseAwareTokenizer:
     - 中文连续段：jieba 切语义词，过滤空白与单字虚词；解决默认正则把整句中文
       坍缩为一个 token、导致 BM25 稀疏召回失效的问题。
     - 非中文段：完全沿用 SimpleTokenizer（lower + 非 \\w 替换 + split），
-      query_points、FP8 等英文/代码标识符与 mem0 默认行为逐 token 一致。
+      query_points、FP8 等英文/代码标识符与默认行为逐 token 一致。
     输出仍交给 Bm25 的 Snowball 英文 stemmer：实测其中文 token 原样流过、
     英文 token 正常词干还原，两条路径互不干扰。
     """
@@ -95,17 +94,38 @@ class ChineseAwareTokenizer:
         return tokens
 
 
-def _manifest_path(out_dir: Path) -> Path:
-    return out_dir / MANIFEST_FILENAME
+def _build_index_text(chunk: dict[str, Any]) -> str:
+    """构造用于稠密嵌入与 BM25 编码的上下文增强文本（前置标题与章节，不修改 payload['text']）。"""
+    text = str(chunk.get("text") or "")
+    title = str(chunk.get("title") or "").strip()
+    section = str(chunk.get("h2_title") or chunk.get("section") or "").strip()
+    if not title and not section:
+        return text
+
+    stripped = text.lstrip()
+    if title and stripped.startswith(title):
+        return text
+    if not title and section and stripped.startswith(section):
+        return text
+
+    if title and section:
+        header = f"{title} - {section}"
+    elif title:
+        header = title
+    else:
+        header = section
+
+    return f"{header}\n{text}" if text else header
 
 
 # ---------- 独立混合打分（零依赖 mem0） ----------
 
+
 def _bm25_params(query: str) -> tuple[float, float]:
     """根据查询词数自适应 BM25 sigmoid 中点与斜率。"""
     n_terms = max(1, len(ChineseAwareTokenizer.tokenize(query)))
-    midpoint = 2.0 + 1.5 * n_terms
-    steepness = 0.5 / math.sqrt(n_terms)
+    midpoint = 0.4 + 1.0 * n_terms
+    steepness = 0.6 / math.sqrt(n_terms)
     return midpoint, steepness
 
 
@@ -117,97 +137,89 @@ def _normalize_bm25(raw_score: float, midpoint: float, steepness: float) -> floa
 
 def _score_and_rank(
     semantic_results: list[dict[str, Any]],
-    bm25_scores: dict[str, float],
+    keyword_results: list[dict[str, Any]] | None,
     *,
     threshold: float,
     top_k: int,
     explain: bool,
 ) -> list[dict[str, Any]]:
-    """语义准入 + BM25 归一化加分融合排序。"""
-    has_bm25 = bool(bm25_scores)
-    max_possible = 2.0 if has_bm25 else 1.0
+    """稠密 ∪ BM25 双路并集准入 + 归一化分数与 RRF 融合排序。"""
+    sem_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
+    ordered_ids: list[str] = []
+    for rank, item in enumerate(semantic_results, start=1):
+        cid = str(item["id"])
+        if cid not in sem_by_id:
+            sem_by_id[cid] = (rank, item)
+            ordered_ids.append(cid)
+
+    bm25_available = keyword_results is not None
+    kw_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
+    if keyword_results:
+        for rank, item in enumerate(keyword_results, start=1):
+            cid = str(item["id"])
+            if cid not in kw_by_id:
+                kw_by_id[cid] = (rank, item)
+                if cid not in sem_by_id:
+                    ordered_ids.append(cid)
+
+    bm25_admit_floor = max(threshold, BM25_ADMISSION_FLOOR)
+    max_rrf_single = 1.0 / (RRF_K + 1)
+    max_rrf = (2.0 * max_rrf_single) if bm25_available else max_rrf_single
+
     ranked: list[dict[str, Any]] = []
-    for item in semantic_results:
-        sem = float(item.get("score") or 0.0)
-        if sem < threshold:
+    for cid in ordered_ids:
+        sem_entry = sem_by_id.get(cid)
+        kw_entry = kw_by_id.get(cid)
+
+        sem = float(sem_entry[1].get("score") or 0.0) if sem_entry is not None else 0.0
+        bm25 = float(kw_entry[1].get("score") or 0.0) if kw_entry is not None else 0.0
+
+        in_kw = kw_entry is not None and bm25 > 0.0
+        if not (sem >= threshold or (in_kw and bm25 >= bm25_admit_floor)):
             continue
-        bm25 = float(bm25_scores.get(item["id"], 0.0))
-        combined = (sem + bm25) / max_possible
+
+        rrf_sem = (1.0 / (RRF_K + sem_entry[0])) if sem_entry is not None else 0.0
+        rrf_kw = (1.0 / (RRF_K + kw_entry[0])) if in_kw and kw_entry is not None else 0.0
+        rrf_raw = rrf_sem + rrf_kw
+        rrf_norm = rrf_raw / max_rrf if max_rrf > 0.0 else 0.0
+
+        sem_eff = max(0.0, min(1.0, sem))
+        bm25_eff = max(0.0, min(1.0, bm25))
+
+        if not bm25_available:
+            combined = min(1.0, 0.95 * sem_eff + 0.05 * rrf_norm)
+        else:
+            primary = max(sem_eff, bm25_eff)
+            secondary = min(sem_eff, bm25_eff)
+            combined = min(1.0, 0.65 * primary + 0.30 * secondary + 0.05 * rrf_norm)
+
+        payload = (
+            sem_entry[1].get("payload")
+            if sem_entry is not None and sem_entry[1].get("payload") is not None
+            else (kw_entry[1].get("payload") if kw_entry is not None else {})
+        )
+
         entry: dict[str, Any] = {
-            "id": item["id"],
+            "id": cid,
             "score": combined,
-            "payload": item["payload"],
-        }
-        if explain:
-            entry["score_details"] = {
+            "payload": payload,
+            "score_details": {
                 "semantic_score": sem,
                 "bm25_score": bm25,
+                "rrf_score": rrf_raw,
                 "combined_score": combined,
             }
-        else:
-            entry["score_details"] = None
+            if explain
+            else None,
+        }
         ranked.append(entry)
+
     ranked.sort(key=lambda r: r["score"], reverse=True)
     return ranked[:top_k]
 
 
-# ---------- Markdown 切片 ----------
-
-def chunk_markdown(slug: str, text: str, max_chars: int = 800) -> list[dict[str, str]]:
-    """按 H2 章节切片；超长章节按段落二次切窗，每片带页面标题保证语义自足。"""
-    lines = text.splitlines()
-    title = next((line[2:].strip() for line in lines if line.startswith("# ")), slug)
-
-    sections: list[tuple[str, list[str]]] = []
-    current_heading = "概述"
-    buffer: list[str] = []
-    for line in lines:
-        if line.startswith("## "):
-            if buffer:
-                sections.append((current_heading, buffer))
-            current_heading = line[3:].strip()
-            buffer = []
-        elif not line.startswith("# "):  # H1 已提取为标题，不进切片正文
-            buffer.append(line)
-    if buffer:
-        sections.append((current_heading, buffer))
-
-    chunks: list[dict[str, str]] = []
-    for heading, body_lines in sections:
-        paragraphs: list[str] = []
-        para_buf: list[str] = []
-        for ln in body_lines:
-            if ln.strip():
-                para_buf.append(ln)
-            elif para_buf:
-                paragraphs.append("\n".join(para_buf))
-                para_buf = []
-        if para_buf:
-            paragraphs.append("\n".join(para_buf))
-        if not paragraphs:
-            continue
-        body = "\n\n".join(paragraphs)
-        prefix = f"{title} - {heading}\n"
-        if len(prefix) + len(body) <= max_chars:
-            windows = [body]
-        else:
-            windows, window = [], ""
-            for paragraph in paragraphs:
-                if window and len(window) + len(paragraph) + 2 > max_chars:
-                    windows.append(window)
-                    window = paragraph
-                else:
-                    window = f"{window}\n\n{paragraph}".strip()
-            if window:
-                windows.append(window)
-        for window in windows:
-            chunks.append(
-                {"slug": slug, "title": title, "section": heading, "text": prefix + window}
-            )
-    return chunks
-
-
 # ---------- 索引主体 ----------
+
 
 def _resolve_qdrant_path(
     qdrant_path: Path | str | None = None,
@@ -233,7 +245,7 @@ def _resolve_qdrant_path(
 
 
 class WikiSearchIndex:
-    """本地 Qdrant 双槽索引；支持 Chunk 级增量更新、分区过滤与 wiki 加权。"""
+    """本地 Qdrant 双槽索引；支持 Chunk 级增量更新、分区/状态过滤与 wiki 加权。"""
 
     def __init__(
         self,
@@ -247,6 +259,7 @@ class WikiSearchIndex:
         self._lock = threading.RLock()
         self.client = QdrantClient(path=self.qdrant_path)
         self._bm25_encoder = None  # None 未尝试 / False 尝试失败 / 对象 可用
+        self._collection_ready: bool = False
         self._closed = False
 
         if embed_fn is None and embed_batch_fn is None:
@@ -272,6 +285,7 @@ class WikiSearchIndex:
     def close(self) -> None:
         """干净关闭底层 QdrantClient，释放本地文件锁（幂等且线程安全）。"""
         with self._lock:
+            self._collection_ready = False
             if not self._closed:
                 self._closed = True
                 try:
@@ -280,7 +294,7 @@ class WikiSearchIndex:
                     pass
 
     def _get_bm25_encoder(self):
-        """懒加载 BM25 编码器，与 mem0 的 sentinel 模式一致（线程安全）。"""
+        """懒加载 BM25 编码器，sentinel 模式缓存（线程安全）。"""
         with self._lock:
             if self._bm25_encoder is None:
                 try:
@@ -293,21 +307,36 @@ class WikiSearchIndex:
                     self._bm25_encoder = False
             return self._bm25_encoder if self._bm25_encoder is not False else None
 
-    def _encode_bm25(self, text: str) -> SparseVector | None:
+    def _encode_bm25_batch(self, texts: list[str]) -> list[SparseVector | None]:
+        """批量编码 BM25 稀疏向量，避免逐条循环调用 fastembed。"""
+        if not texts:
+            return []
         with self._lock:
             encoder = self._get_bm25_encoder()
             if encoder is None:
-                return None
-            sparse = list(encoder.embed([text]))[0]
-            return SparseVector(indices=sparse.indices.tolist(), values=sparse.values.tolist())
+                return [None] * len(texts)
+            sparses = list(encoder.embed(texts))
+            return [
+                SparseVector(indices=sp.indices.tolist(), values=sp.values.tolist())
+                for sp in sparses
+            ]
+
+    def _encode_bm25(self, text: str) -> SparseVector | None:
+        encoded = self._encode_bm25_batch([text])
+        return encoded[0] if encoded else None
 
     def _collection_exists(self) -> bool:
         with self._lock:
+            if self._collection_ready:
+                return True
             existing = {col.name for col in self.client.get_collections().collections}
-            return COLLECTION_NAME in existing
+            if COLLECTION_NAME in existing:
+                self._collection_ready = True
+                return True
+            return False
 
     def _create_collection(self, vector_size: int | None = None) -> None:
-        """建表参数与 mem0 create_col 对齐：默认稠密槽 + bm25 稀疏槽（IDF）。"""
+        """建表：默认稠密槽（COSINE）+ bm25 稀疏槽（IDF）。"""
         with self._lock:
             size = vector_size or self._embed_dim or embed_dims
             self._embed_dim = size
@@ -318,6 +347,7 @@ class WikiSearchIndex:
                     "bm25": SparseVectorParams(modifier=models.Modifier.IDF),
                 },
             )
+            self._collection_ready = True
 
     def _ensure_collection(self, vector_size: int | None = None) -> None:
         with self._lock:
@@ -325,29 +355,17 @@ class WikiSearchIndex:
                 self._create_collection(vector_size=vector_size)
 
     def recreate_collection(self, vector_size: int | None = None) -> None:
-        """分词器版本变更或显式 --rebuild 时清空双槽数据后重建。"""
+        """分词器版本变更或显式全量重建时清空双槽数据后重建。"""
         with self._lock:
+            self._collection_ready = False
             if self._collection_exists():
+                self._collection_ready = False
                 self.client.delete_collection(collection_name=COLLECTION_NAME)
             if vector_size is not None or self._embed_dim is not None:
                 self._create_collection(vector_size=vector_size)
 
     def _recreate_collection(self, vector_size: int | None = None) -> None:
         self.recreate_collection(vector_size=vector_size)
-
-    def _point_id(self, slug: str, chunk_index: int) -> uuid.UUID:
-        return uuid.uuid5(POINT_NAMESPACE, f"{slug}#{chunk_index}")
-
-    def _delete_page(self, slug: str) -> None:
-        with self._lock:
-            if not self._collection_exists():
-                return
-            self.client.delete(
-                collection_name=COLLECTION_NAME,
-                points_selector=Filter(
-                    must=[FieldCondition(key="slug", match=MatchValue(value=slug))]
-                ),
-            )
 
     # ---------- 细粒度 Chunk / Doc CRUD 接口 ----------
 
@@ -356,12 +374,13 @@ class WikiSearchIndex:
         chunks: list[dict[str, Any]],
         dense_vectors: list[list[float]] | None = None,
     ) -> list[str]:
-        """写入或更新指定 Chunks（同时更新稠密槽与 BM25 稀疏槽）。"""
+        """写入或更新指定 Chunks（同时更新稠密槽与 BM25 稀疏槽；索引文本带标题/章节前缀，payload['text'] 保持原文）。"""
         if not chunks:
             return []
 
+        index_texts = [_build_index_text(chunk) for chunk in chunks]
         if dense_vectors is None:
-            dense_vectors = self._embed_batch([chunk["text"] for chunk in chunks])
+            dense_vectors = self._embed_batch(index_texts)
         if len(dense_vectors) != len(chunks):
             raise ValueError(
                 f"dense_vectors 长度 ({len(dense_vectors)}) 与 chunks 长度 ({len(chunks)}) 不一致"
@@ -369,17 +388,17 @@ class WikiSearchIndex:
 
         with self._lock:
             self._ensure_collection(vector_size=len(dense_vectors[0]))
+            sparse_vectors = self._encode_bm25_batch(index_texts)
 
             points: list[PointStruct] = []
             point_ids: list[str] = []
-            for chunk, vector in zip(chunks, dense_vectors):
+            for chunk, vector, sparse in zip(chunks, dense_vectors, sparse_vectors):
                 pid = str(
                     chunk.get("qdrant_point_id")
                     or chunk.get("point_id")
                     or chunk.get("chunk_id")
                     or uuid.uuid4()
                 )
-                sparse = self._encode_bm25(chunk["text"])
                 named_vectors: dict[str, Any] = {"": vector}
                 if sparse is not None:
                     named_vectors["bm25"] = sparse
@@ -401,39 +420,46 @@ class WikiSearchIndex:
             return point_ids
 
     def update_chunks_bm25_only(self, chunks: list[dict[str, Any]]) -> int:
-        """仅原地刷新指定 Chunks 的 BM25 稀疏向量与文本 payload，保留原稠密向量（0 Dense 嵌入）。"""
+        """仅原地批量刷新指定 Chunks 的 BM25 稀疏向量与文本 payload，保留原稠密向量（0 Dense 嵌入）。"""
         if not chunks:
             return 0
         with self._lock:
             if not self._collection_exists():
                 return 0
 
-            updated = 0
-            for chunk in chunks:
+            index_texts = [_build_index_text(chunk) for chunk in chunks]
+            sparse_vectors = self._encode_bm25_batch(index_texts)
+
+            point_vectors: list[PointVectors] = []
+            payload_ops: list[tuple[str, dict[str, Any]]] = []
+            for chunk, sparse in zip(chunks, sparse_vectors):
                 pid = str(
                     chunk.get("qdrant_point_id")
                     or chunk.get("point_id")
                     or chunk["chunk_id"]
                 )
-                sparse = self._encode_bm25(chunk["text"])
                 if sparse is not None:
-                    self.client.update_vectors(
-                        collection_name=COLLECTION_NAME,
-                        points=[PointVectors(id=pid, vector={"bm25": sparse})],
-                    )
+                    point_vectors.append(PointVectors(id=pid, vector={"bm25": sparse}))
                 payload_update = {
                     k: v for k, v in chunk.items() if k not in ("qdrant_point_id", "point_id")
                 }
                 if "section" not in payload_update and "h2_title" in payload_update:
                     payload_update["section"] = payload_update["h2_title"]
                 if payload_update:
-                    self.client.set_payload(
-                        collection_name=COLLECTION_NAME,
-                        payload=payload_update,
-                        points=[pid],
-                    )
-                updated += 1
-            return updated
+                    payload_ops.append((pid, payload_update))
+
+            if point_vectors:
+                self.client.update_vectors(
+                    collection_name=COLLECTION_NAME,
+                    points=point_vectors,
+                )
+            for pid, payload_update in payload_ops:
+                self.client.set_payload(
+                    collection_name=COLLECTION_NAME,
+                    payload=payload_update,
+                    points=[pid],
+                )
+            return len(chunks)
 
     def update_doc_metadata_only(
         self, doc_path: str, payload_updates: dict[str, Any]
@@ -476,102 +502,20 @@ class WikiSearchIndex:
                 ),
             )
 
-    def build(self, out_dir: Path, force_rebuild: bool = False) -> dict[str, Any]:
-        """增量构建索引：按内容哈希跳过未变页，删除失效页，重写变更页。
-
-        force_rebuild 或 manifest 记录的 TOKENIZER_VERSION 与当前不一致时，
-        清空 collection 全量重建（分词规则变化后旧稀疏向量的 term 空间已失效）。
-        """
-        docs_dir = out_dir / "docs"
-        if not docs_dir.is_dir():
-            raise FileNotFoundError(f"{docs_dir} 不存在，请先生成 wiki 页面。")
-
-        manifest_path = _manifest_path(out_dir)
-        pages: dict[str, dict[str, Any]] = {}
-        if manifest_path.exists() and not force_rebuild:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            # 新格式为 {"_meta": ..., "pages": {...}}；旧格式（裸 slug 映射）直接视为失效
-            if isinstance(raw.get("pages"), dict):
-                if raw.get("_meta", {}).get("tokenizer_version") == TOKENIZER_VERSION:
-                    pages = raw["pages"]
-                else:
-                    self._recreate_collection()
-            else:
-                self._recreate_collection()
-        elif force_rebuild:
-            self._recreate_collection()
-
-        current_slugs: set[str] = set()
-        indexed_pages = 0
-        indexed_chunks = 0
-        for md_file in sorted(docs_dir.glob("*.md")):
-            slug = md_file.stem
-            current_slugs.add(slug)
-            content = md_file.read_text(encoding="utf-8")
-            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if pages.get(slug, {}).get("hash") == content_hash:
-                indexed_chunks += pages[slug]["chunks"]
-                continue
-
-            chunks = chunk_markdown(slug, content)
-            dense_vectors = self._embed_batch([chunk["text"] for chunk in chunks])
-            if dense_vectors:
-                self._ensure_collection(vector_size=len(dense_vectors[0]))
-            points = []
-            for index, (chunk, vector) in enumerate(zip(chunks, dense_vectors)):
-                sparse = self._encode_bm25(chunk["text"])
-                named_vectors: dict[str, Any] = {"": vector}
-                if sparse is not None:
-                    named_vectors["bm25"] = sparse
-                points.append(
-                    PointStruct(
-                        id=self._point_id(slug, index),
-                        vector=named_vectors,
-                        payload={
-                            **chunk,
-                            "doc_path": md_file.relative_to(docs_dir).as_posix(),
-                            "zone": "wiki",
-                            "chunk_index": index,
-                            "hash": content_hash,
-                        },
-                    )
-                )
-            with self._lock:
-                self._delete_page(slug)
-                if points:
-                    self.client.upsert(collection_name=COLLECTION_NAME, points=points)
-            pages[slug] = {"hash": content_hash, "chunks": len(chunks)}
-            indexed_pages += 1
-            indexed_chunks += len(chunks)
-
-        for stale_slug in set(pages) - current_slugs:
-            self._delete_page(stale_slug)
-            pages.pop(stale_slug)
-
-        manifest_path.write_text(
-            json.dumps(
-                {"_meta": {"tokenizer_version": TOKENIZER_VERSION}, "pages": pages},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        return {
-            "indexed_pages": indexed_pages,
-            "indexed_chunks": indexed_chunks,
-            "total_pages": len(current_slugs),
-            "total_chunks": sum(item["chunks"] for item in pages.values()),
-        }
-
     # ---------- 检索 ----------
 
     @staticmethod
-    def _build_scope_filter(scope: str) -> Filter | None:
+    def _build_scope_filter(scope: str) -> Filter:
+        must_not = [
+            FieldCondition(key="status", match=MatchValue(value="draft")),
+            FieldCondition(key="status", match=MatchValue(value="archived")),
+        ]
         if scope in ("wiki", "notes", "sources"):
             return Filter(
-                must=[FieldCondition(key="zone", match=MatchValue(value=scope))]
+                must=[FieldCondition(key="zone", match=MatchValue(value=scope))],
+                must_not=must_not,
             )
-        return None
+        return Filter(must_not=must_not)
 
     @staticmethod
     def _apply_wiki_boost(
@@ -644,9 +588,10 @@ class WikiSearchIndex:
         threshold: float = DEFAULT_THRESHOLD,
         explain: bool = False,
     ) -> list[dict[str, Any]]:
-        """三种模式：semantic 纯稠密 / keyword 纯 BM25 / hybrid mem0 同款加分融合。
+        """三种模式：semantic 纯稠密 / keyword 纯 BM25 / hybrid 双路并集 + RRF 融合。
 
         scope: "all"（全区检索，对 zone=="wiki" 施加 1.15x 权重加成）| "wiki" | "notes" | "sources"
+        默认排除 status=="draft" 与 status=="archived" 的切片。
         """
         if scope not in VALID_SCOPES:
             raise ValueError(f"无效的 scope={scope!r}，仅支持 {sorted(VALID_SCOPES)}")
@@ -688,7 +633,7 @@ class WikiSearchIndex:
             ]
             return self._apply_wiki_boost(raw, scope=scope, top_k=top_k, explain=explain)
 
-        # hybrid：内置过取、sigmoid 归一化与加分排序（零依赖 mem0）
+        # hybrid：稠密 ∪ BM25 并集准入、sigmoid 归一化与 RRF 融合排序（零依赖 mem0）
         internal_limit = max(top_k * 4, 60)
         semantic_points = self._semantic_search(
             query, internal_limit, query_filter=query_filter
@@ -697,38 +642,34 @@ class WikiSearchIndex:
             query, internal_limit, query_filter=query_filter
         )
 
-        candidates = [
+        semantic_candidates = [
             {"id": str(point.id), "score": point.score, "payload": point.payload}
             for point in semantic_points
         ]
-        bm25_scores: dict[str, float] = {}
-        if keyword_points:
-            midpoint, steepness = _bm25_params(query)
-            for point in keyword_points:
-                if point.score and point.score > 0:
-                    bm25_scores[str(point.id)] = _normalize_bm25(
-                        point.score, midpoint, steepness
-                    )
+        keyword_candidates: list[dict[str, Any]] | None
+        if keyword_points is None:
+            keyword_candidates = None
+        else:
+            keyword_candidates = []
+            if keyword_points:
+                midpoint, steepness = _bm25_params(query)
+                for point in keyword_points:
+                    if point.score and point.score > 0:
+                        keyword_candidates.append(
+                            {
+                                "id": str(point.id),
+                                "score": _normalize_bm25(
+                                    point.score, midpoint, steepness
+                                ),
+                                "payload": point.payload,
+                            }
+                        )
 
         ranked = _score_and_rank(
-            semantic_results=candidates,
-            bm25_scores=bm25_scores,
+            semantic_results=semantic_candidates,
+            keyword_results=keyword_candidates,
             threshold=threshold,
             top_k=fetch_k,
             explain=explain,
         )
         return self._apply_wiki_boost(ranked, scope=scope, top_k=top_k, explain=explain)
-
-
-def make_snippet(text: str, query: str, width: int = 80) -> str:
-    """命中片段：有关键词直命中时取词窗口，否则取切片开头（语义命中场景）。"""
-    compact = " ".join(text.split())
-    for term in query.split():
-        position = compact.find(term)
-        if position >= 0:
-            start = max(0, position - width)
-            end = min(len(compact), position + len(term) + width)
-            prefix = "…" if start > 0 else ""
-            suffix = "…" if end < len(compact) else ""
-            return prefix + compact[start:end] + suffix
-    return compact[: width * 2] + ("…" if len(compact) > width * 2 else "")

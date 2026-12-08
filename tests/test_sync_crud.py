@@ -584,32 +584,8 @@ def test_sync_ignores_system_dirs_and_supports_dry_run_and_full(tmp_path: Path):
 # ---------- Coverage & Concurrency Additions ----------
 
 
-def test_search_index_chunk_markdown_snippet_build_and_edge_cases(tmp_path: Path, monkeypatch):
-    """Covers chunk_markdown, make_snippet, build(), init variants, hybrid search, and edge cases."""
-    from aiwiki.search_index import chunk_markdown, make_snippet
-
-    # chunk_markdown: H1 extraction, empty section skipped, max_chars paragraph windowing
-    long_p1 = "A" * 60
-    long_p2 = "B" * 60
-    md = (
-        "# My Page\n\n"
-        "## EmptySection\n\n"
-        "## LongSection\n"
-        f"{long_p1}\n\n{long_p2}\n"
-    )
-    chunks = chunk_markdown("my-page", md, max_chars=80)
-    assert len(chunks) == 2
-    assert chunks[0]["title"] == "My Page"
-    assert chunks[0]["section"] == "LongSection"
-
-    # make_snippet: keyword in middle, at start, and fallback
-    text = ("x" * 50) + " FlashAttention " + ("y" * 50)
-    snip_mid = make_snippet(text, "FlashAttention", width=10)
-    assert snip_mid.startswith("…") and snip_mid.endswith("…") and "FlashAttention" in snip_mid
-    assert make_snippet("short text", "missing", width=20) == "short text"
-    assert make_snippet("z" * 100, "missing", width=10).endswith("…")
-
-    # Init variants: :memory:, embed_fn only, embed_batch_fn only, AIWIKI_QDRANT_PATH, vault_root
+def test_search_index_init_variants_hybrid_and_edge_cases(tmp_path: Path, monkeypatch):
+    """Covers WikiSearchIndex init variants, hybrid search with wiki boost, and edge cases."""
     embed_one, embed_batch, _ = _make_deterministic_embedder(dim=8)
     idx_mem = WikiSearchIndex(qdrant_path=":memory:", embed_fn=embed_one)
     assert idx_mem.search("anything") == []
@@ -637,51 +613,39 @@ def test_search_index_chunk_markdown_snippet_build_and_edge_cases(tmp_path: Path
     assert (tmp_path / "vr" / ".aiwiki" / "qdrant").is_dir()
     idx_vr.close()
 
-    # Legacy build() + incremental + stale page delete + manifest mismatch + hybrid search
-    out_dir = tmp_path / "legacy_out"
-    idx_build = WikiSearchIndex(qdrant_path=":memory:", embed_fn=embed_one, embed_batch_fn=embed_batch)
+    idx_hyb = WikiSearchIndex(qdrant_path=":memory:", embed_fn=embed_one, embed_batch_fn=embed_batch)
     try:
-        with pytest.raises(FileNotFoundError):
-            idx_build.build(out_dir)
-
-        docs_dir = out_dir / "docs"
-        docs_dir.mkdir(parents=True)
-        (docs_dir / "p1.md").write_text("# P1\n\n## Intro\nFlashAttention SRAM kernel.\n", encoding="utf-8")
-        (docs_dir / "p2.md").write_text("# P2\n\n## Intro\nPagedAttention KV cache.\n", encoding="utf-8")
-        st1 = idx_build.build(out_dir)
-        assert st1["indexed_pages"] == 2
-
-        # Second build skips unchanged pages
-        st2 = idx_build.build(out_dir)
-        assert st2["indexed_pages"] == 0
-
-        # Hybrid search + explain on scope="all" and scope="wiki"
-        hyb = idx_build.search("FlashAttention", mode="hybrid", scope="all", top_k=5, threshold=0.0, explain=True)
+        idx_hyb.upsert_chunks(
+            [
+                {
+                    "chunk_id": str(uuid.uuid4()),
+                    "doc_path": "wiki/topics/p1.md",
+                    "zone": "wiki",
+                    "title": "P1",
+                    "h2_title": "Intro",
+                    "text": "FlashAttention SRAM kernel.",
+                },
+                {
+                    "chunk_id": str(uuid.uuid4()),
+                    "doc_path": "notes/p2.md",
+                    "zone": "notes",
+                    "title": "P2",
+                    "h2_title": "Intro",
+                    "text": "PagedAttention KV cache.",
+                },
+            ]
+        )
+        hyb = idx_hyb.search(
+            "FlashAttention", mode="hybrid", scope="all", top_k=5, threshold=0.0, explain=True
+        )
         assert len(hyb) >= 1
         assert hyb[0]["score_details"]["wiki_boost"] == WIKI_SCOPE_BOOST
 
-        # Delete p2.md -> stale cleanup; old manifest format -> recreate
-        (docs_dir / "p2.md").unlink()
-        st3 = idx_build.build(out_dir)
-        assert st3["total_pages"] == 1
-
-        (out_dir / ".search_index.json").write_text('{"_meta": {"tokenizer_version": 1}, "pages": {}}', encoding="utf-8")
-        st4 = idx_build.build(out_dir)
-        assert st4["indexed_pages"] == 1
-
-        (out_dir / ".search_index.json").write_text('{"p1": "legacy"}', encoding="utf-8")
-        st5 = idx_build.build(out_dir)
-        assert st5["indexed_pages"] == 1
-
-        st6 = idx_build.build(out_dir, force_rebuild=True)
-        assert st6["indexed_pages"] == 1
-
-        # Keyword search when BM25 encoder unavailable raises RuntimeError
-        idx_build._bm25_encoder = False
+        idx_hyb._bm25_encoder = False
         with pytest.raises(RuntimeError):
-            idx_build.search("FlashAttention", mode="keyword")
+            idx_hyb.search("FlashAttention", mode="keyword")
     finally:
-        idx_build.close()
+        idx_hyb.close()
 
 
 def test_sync_engine_t3_draft_transition_concurrency_and_no_wiki_feedback_loop(tmp_path: Path):
@@ -858,3 +822,127 @@ def test_sync_engine_t3_draft_transition_concurrency_and_no_wiki_feedback_loop(t
     finally:
         idx.close()
         db.close()
+
+
+def test_sync_delete_qdrant_failure_preserves_sqlite_and_retries_cleanly(tmp_path: Path):
+    """If Qdrant delete_doc throws during _apply_delete, SQLite keeps the row & chunks so retry succeeds."""
+    vault, db, idx, engine, _ = _make_engine(tmp_path)
+    try:
+        target = vault / "docs" / "wiki" / "topics" / "fragile-del.md"
+        target.write_text(
+            "# Fragile Delete\n\n## Details\nGhostGuardToken777 ensures no orphan vectors remain.\n",
+            encoding="utf-8",
+        )
+        caller = vault / "docs" / "notes" / "ref-fragile.md"
+        caller.write_text(
+            "# Ref\n\n## Links\nPoints to [Fragile](../wiki/topics/fragile-del.md).\n",
+            encoding="utf-8",
+        )
+        engine.sync()
+        assert db.get_document("wiki/topics/fragile-del.md") is not None
+        assert len(db.get_chunks("wiki/topics/fragile-del.md")) == 1
+        assert db.list_broken_links() == []
+
+        # Remove file on disk, then simulate transient Qdrant delete_doc failure
+        target.unlink()
+        orig_delete_doc = idx.delete_doc
+
+        def fail_delete_doc(doc_path: str) -> None:
+            raise RuntimeError("qdrant delete_doc transient failure")
+
+        idx.delete_doc = fail_delete_doc  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="qdrant delete_doc transient failure"):
+            engine.sync()
+
+        # SQLite document, chunks, incoming links, and pending_impacts MUST contain no delete event yet!
+        assert db.get_document("wiki/topics/fragile-del.md") is not None
+        assert len(db.get_chunks("wiki/topics/fragile-del.md")) == 1
+        assert db.list_broken_links() == []
+        assert all(i["event_type"] != "delete" for i in db.list_pending_impacts("pending"))
+        assert db.count_pending_impacts("pending") == 1  # only the initial notes/ref-fragile.md create impact
+
+        # Restore Qdrant and retry sync() -> cleans up Qdrant AND SQLite cleanly
+        idx.delete_doc = orig_delete_doc  # type: ignore[method-assign]
+        retry_res = engine.sync()
+        assert retry_res["deleted"] == ["wiki/topics/fragile-del.md"]
+        assert retry_res["broken_inlinks"] == 1
+        assert db.get_document("wiki/topics/fragile-del.md") is None
+        assert db.get_chunks("wiki/topics/fragile-del.md") == []
+        assert idx.search("GhostGuardToken777", mode="keyword", scope="all") == []
+        assert len(db.list_broken_links()) == 1
+        assert db.count_pending_impacts("pending") == 2
+    finally:
+        idx.close()
+        db.close()
+
+
+def test_sync_stat_cache_skips_unchanged_reads_and_hoists_known_entities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """_stat_cache avoids redundant Path.read_text on unchanged scans and get_known_entities runs once per sync."""
+    vault, db, idx, engine, _ = _make_engine(tmp_path)
+    try:
+        for i in range(4):
+            (vault / "docs" / "wiki" / "entities" / f"ent-{i}.md").write_text(
+                f"---\ntitle: EntityAlpha{i}\naliases: [EA{i}]\n---\n\n# EntityAlpha{i}\n\n## Info\nEntity {i} details.\n",
+                encoding="utf-8",
+            )
+
+        entity_queries = 0
+        orig_get_entities = db.get_known_entities
+
+        def spy_get_entities() -> set[str]:
+            nonlocal entity_queries
+            entity_queries += 1
+            return orig_get_entities()
+
+        monkeypatch.setattr(db, "get_known_entities", spy_get_entities)
+
+        read_paths: list[str] = []
+        orig_read_text = Path.read_text
+
+        def spy_read_text(self_path: Path, *args, **kwargs) -> str:
+            if self_path.suffix == ".md":
+                read_paths.append(self_path.name)
+            return orig_read_text(self_path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", spy_read_text)
+
+        # 1. First sync reads all 4 files and queries get_known_entities strictly ONCE
+        res1 = engine.sync()
+        assert len(res1["created"]) == 4
+        assert len(read_paths) == 4
+        assert entity_queries == 1
+
+        # 2. Second sync with 0 disk edits skips Path.read_text completely (0 reads)
+        read_paths.clear()
+        entity_queries = 0
+        res2 = engine.sync()
+        assert res2["unchanged"] == 4
+        assert read_paths == []
+        assert entity_queries == 1
+
+        # 3. Same-length content edit on ent-2.md is immediately detected and reads ONLY ent-2.md
+        read_paths.clear()
+        ent2 = vault / "docs" / "wiki" / "entities" / "ent-2.md"
+        ent2.write_text(
+            "---\ntitle: EntityAlpha2\naliases: [EA2]\n---\n\n# EntityAlpha2\n\n## Info\nEntity 9 details.\n",
+            encoding="utf-8",
+        )
+        res3 = engine.sync()
+        assert [u["path"] for u in res3["updated"]] == ["wiki/entities/ent-2.md"]
+        assert read_paths == ["ent-2.md"]
+
+        # 4. Unlinking ent-3.md prunes it from _stat_cache
+        (vault / "docs" / "wiki" / "entities" / "ent-3.md").unlink()
+        engine.sync()
+        assert "wiki/entities/ent-3.md" not in engine._stat_cache
+
+        # 5. full=True clears _stat_cache and forces fresh reads of all remaining docs
+        read_paths.clear()
+        engine.sync(full=True)
+        assert sorted(read_paths) == ["ent-0.md", "ent-1.md", "ent-2.md"]
+    finally:
+        idx.close()
+        db.close()
+

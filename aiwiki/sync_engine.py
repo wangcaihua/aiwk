@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 import threading
 import uuid
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any, Callable
 
 from aiwiki.diff_engine import DocChangePlan, classify_document_change
 from aiwiki.parser import (
+    IGNORED_DIRS,
     ParsedChunk,
     ParsedDoc,
     normalize_rel_path,
@@ -18,8 +20,6 @@ from aiwiki.parser import (
 from aiwiki.search_index import TOKENIZER_VERSION, WikiSearchIndex
 from aiwiki.state_db import StateDB
 from aiwiki.vault_ops import git_run
-
-IGNORED_DIRS = frozenset({".obsidian", "attachments", "stylesheets", "exports", ".git"})
 
 
 def _is_ignored_path(rel_parts: tuple[str, ...]) -> bool:
@@ -87,25 +87,54 @@ class SyncEngine:
         self.search_index = search_index
         self.semantic_sim_fn = semantic_sim_fn
         self._sync_lock = threading.RLock()
+        self._stat_cache: dict[str, tuple[int, int, str, str]] = {}
 
     def _scan_docs(self) -> dict[str, tuple[Path, str, str]]:
         """Scan docs/**/*.md ignoring .obsidian/, attachments/, stylesheets/.
 
+        Uses `(st_mtime_ns, st_size)` stat cache to skip reading and hashing unchanged files.
         Returns {rel_path: (abs_path, content, file_sha256)}.
         """
         if not self.docs_dir.is_dir():
+            self._stat_cache.clear()
             return {}
         found: dict[str, tuple[Path, str, str]] = {}
         for md_file in sorted(self.docs_dir.rglob("*.md")):
-            if not md_file.is_file():
+            try:
+                st = md_file.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             rel = md_file.relative_to(self.docs_dir)
             if _is_ignored_path(rel.parts):
                 continue
             rel_path = normalize_rel_path(rel.as_posix())
-            content = md_file.read_text(encoding="utf-8")
-            found[rel_path] = (md_file, content, sha256_text(content))
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            cached = self._stat_cache.get(rel_path)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                content, file_sha = cached[2], cached[3]
+            else:
+                content = md_file.read_text(encoding="utf-8")
+                file_sha = sha256_text(content)
+                self._stat_cache[rel_path] = (mtime_ns, size, content, file_sha)
+            found[rel_path] = (md_file, content, file_sha)
+
+        for cached_path in list(self._stat_cache):
+            if cached_path not in found:
+                del self._stat_cache[cached_path]
         return found
+
+    @staticmethod
+    def _record_doc_entities(known_entities: set[str], parsed: ParsedDoc) -> None:
+        title = (parsed.title or "").strip()
+        if title:
+            known_entities.add(title)
+        for alias in parsed.aliases:
+            cleaned = str(alias).strip()
+            if cleaned:
+                known_entities.add(cleaned)
 
     def _get_doc_outlinks(self, src_path: str) -> list[dict[str, Any]]:
         return self.state_db.get_outlinks(src_path)
@@ -220,6 +249,12 @@ class SyncEngine:
             if qdrant_chunks:
                 self.search_index.upsert_chunks(qdrant_chunks)
 
+            eff_ai_sha = last_ai_sha256
+            if eff_ai_sha is None and parsed.zone == "wiki":
+                pending_sha = self.state_db.get_cursor(f"pending_ai_sha:{parsed.path}")
+                if pending_sha == parsed.file_sha256:
+                    eff_ai_sha = pending_sha
+
             self.state_db.upsert_document(
                 path=parsed.path,
                 zone=parsed.zone,
@@ -228,7 +263,7 @@ class SyncEngine:
                 file_sha256=parsed.file_sha256,
                 frontmatter=parsed.frontmatter,
                 status=parsed.status,
-                last_ai_sha256=last_ai_sha256,
+                last_ai_sha256=eff_ai_sha,
             )
             self.state_db.replace_chunks(parsed.path, chunk_rows)
             self.state_db.resolve_and_store_links(
@@ -273,12 +308,19 @@ class SyncEngine:
         if not dry_run:
             old_doc = self.state_db.get_document(old_path)
             inlinks = self._get_doc_inlinks(old_path)
-            broken_inlinks = self.state_db.mark_inlinks_broken(old_path)
-            point_ids = self.state_db.delete_document(old_path)
-            deleted_points = len(point_ids)
+            point_ids = [
+                c["qdrant_point_id"]
+                for c in self.state_db.get_chunks(old_path)
+                if c.get("qdrant_point_id")
+            ]
+            # Delete from Qdrant FIRST so a Qdrant failure keeps the SQLite row intact for retry on next sync()
             self.search_index.delete_doc(old_path)
             if point_ids:
                 self.search_index.delete_chunk_ids(point_ids)
+
+            broken_inlinks = self.state_db.mark_inlinks_broken(old_path)
+            self.state_db.delete_document(old_path)
+            deleted_points = len(point_ids)
             self.state_db.add_pending_impact(
                 "delete",
                 old_path,
@@ -696,6 +738,8 @@ class SyncEngine:
         dry_run: bool = False,
         explain: bool = False,
     ) -> dict[str, Any]:
+        if full:
+            self._stat_cache.clear()
         disk_docs = self._scan_docs()
         db_docs = {d["path"]: d for d in self.state_db.list_documents()}
 
@@ -727,10 +771,12 @@ class SyncEngine:
         created_paths = set(disk_docs.keys()) - set(db_docs.keys())
         common_paths = set(db_docs.keys()) & set(disk_docs.keys())
 
+        # Load known_entities ONCE and maintain incrementally across creates/renames/updates
+        known_entities = self.state_db.get_known_entities()
+
         # 1. Detect and apply Renames (0 embedding)
         rename_pairs = self._detect_renames(deleted_paths, created_paths, db_docs, disk_docs)
         renamed_edited_paths: list[str] = []
-        known_entities = self.state_db.get_known_entities()
 
         for old_rel, new_rel in rename_pairs:
             deleted_paths.discard(old_rel)
@@ -740,6 +786,7 @@ class SyncEngine:
             ev = self._apply_rename(
                 old_rel, new_rel, parsed_new, db_docs[old_rel], dry_run=dry_run, explain=explain
             )
+            self._record_doc_entities(known_entities, parsed_new)
             renamed.append({"old_path": old_rel, "new_path": new_rel})
             events.append(ev)
             total_healed += ev.get("healed_links", 0)
@@ -756,7 +803,6 @@ class SyncEngine:
         # 3. Apply Creates (full embed + reverse broken-link healing)
         for new_rel in sorted(created_paths):
             _, content, _ = disk_docs[new_rel]
-            known_entities = self.state_db.get_known_entities()
             parsed = parse_document(new_rel, content, known_entities=known_entities)
             ev = self._apply_create(
                 parsed,
@@ -764,6 +810,7 @@ class SyncEngine:
                 explain=explain,
                 last_ai_sha256=saved_ai_shas.get(parsed.path),
             )
+            self._record_doc_entities(known_entities, parsed)
             created.append(new_rel)
             events.append(ev)
             total_healed += ev.get("healed_links", 0)
@@ -780,7 +827,6 @@ class SyncEngine:
                 unchanged += 1
                 continue
 
-            known_entities = self.state_db.get_known_entities()
             parsed = parse_document(rel_path, content, known_entities=known_entities)
             old_chunks = self.state_db.get_chunks(rel_path)
             old_links = self._get_doc_outlinks(rel_path)
@@ -800,6 +846,7 @@ class SyncEngine:
                 dry_run=dry_run,
                 explain=explain,
             )
+            self._record_doc_entities(known_entities, parsed)
             updated.append({"path": rel_path, "level": plan.level, "reason": plan.reason})
             events.append(ev)
             total_dense += dense_n

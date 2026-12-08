@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from aiwiki.state_db import StateDB
 from aiwiki.vault_ops import (
     HumanEditGuard,
+    atomic_write_text,
     git_commit_scoped,
     git_file_is_dirty,
     git_run,
@@ -17,6 +21,7 @@ from aiwiki.vault_ops import (
     make_slug,
     parse_llm_json,
     relative_md_link,
+    resolve_vault_doc_path,
     set_last_ai_sha,
     snapshot_if_human_edited,
 )
@@ -142,3 +147,62 @@ def test_git_ops_and_human_edit_guard(tmp_path: Path):
         assert snapshot_if_human_edited(vault, db, "wiki/topics/a.md", "# A\n\nhuman edit\n") is True
     finally:
         db.close()
+
+
+def test_atomic_write_text_and_cleanup_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    target = tmp_path / "nested" / "dir" / "page.md"
+    atomic_write_text(target, "# Version 1\n\nHello UTF-8 中文\n")
+    assert target.read_text(encoding="utf-8") == "# Version 1\n\nHello UTF-8 中文\n"
+    assert list(target.parent.glob("*.tmp")) == []
+    assert list(target.parent.glob(".*.tmp")) == []
+
+    # Overwrite existing file atomically
+    atomic_write_text(target, "# Version 2\n")
+    assert target.read_text(encoding="utf-8") == "# Version 2\n"
+    assert list(target.parent.iterdir()) == [target]
+
+    # Simulated failure in os.replace cleans up sibling .tmp and leaves target intact
+    def boom_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        atomic_write_text(target, "# Partial Version 3\n")
+
+    assert target.read_text(encoding="utf-8") == "# Version 2\n"
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_resolve_vault_doc_path_normalization_and_traversal_guard(tmp_path: Path):
+    vault = tmp_path / "vault"
+    doc_abs = vault / "docs" / "wiki" / "topics" / "kv-cache.md"
+    doc_abs.parent.mkdir(parents=True)
+    doc_abs.write_text("# KV Cache\n", encoding="utf-8")
+
+    # Docs-relative, vault-relative, ./docs-relative, and absolute paths all normalize identically
+    for raw in (
+        "wiki/topics/kv-cache.md",
+        "./wiki/topics/kv-cache.md",
+        "docs/wiki/topics/kv-cache.md",
+        "./docs/wiki/topics/kv-cache.md",
+        str(doc_abs.resolve()),
+    ):
+        resolved_abs, rel_path = resolve_vault_doc_path(vault, raw)
+        assert resolved_abs == doc_abs.resolve()
+        assert rel_path == "wiki/topics/kv-cache.md"
+
+    # Empty, docs root directory itself, or path traversal outside docs/ must raise ValueError
+    for bad in (
+        "",
+        "   ",
+        ".",
+        "docs",
+        "docs/",
+        "../outside.md",
+        "docs/../../outside.md",
+        "wiki/../../../outside.md",
+        str((tmp_path / "outside.md").resolve()),
+    ):
+        with pytest.raises(ValueError):
+            resolve_vault_doc_path(vault, bad)
+

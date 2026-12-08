@@ -22,7 +22,6 @@ from aiwiki.daemon.server import DaemonServer, run_daemon
 from aiwiki.daemon.service import DaemonService
 from aiwiki.daemon.watcher import (
     DEFAULT_FAST_DEBOUNCE_SECONDS,
-    DEFAULT_MEM0_SYNC_INTERVAL_SECONDS,
     DEFAULT_SLOW_INTERVAL_SECONDS,
     VaultWatcher,
 )
@@ -31,7 +30,6 @@ __all__ = [
     "DAEMON_DIR_NAME",
     "DAEMON_VERSION",
     "DEFAULT_FAST_DEBOUNCE_SECONDS",
-    "DEFAULT_MEM0_SYNC_INTERVAL_SECONDS",
     "DEFAULT_SLOW_INTERVAL_SECONDS",
     "DaemonError",
     "DaemonServer",

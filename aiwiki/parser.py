@@ -14,6 +14,7 @@ from urllib.parse import unquote
 import yaml
 
 VALID_ZONES = frozenset({"wiki", "notes", "sources"})
+IGNORED_DIRS = frozenset({".obsidian", "attachments", "stylesheets", "exports", ".git"})
 ATTACHMENT_EXTS = frozenset(
     {
         ".png",

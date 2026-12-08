@@ -321,6 +321,7 @@ def test_watcher_edge_cases_and_watchdog_fallback(tmp_path: Path, monkeypatch: p
     intervals = load_daemon_intervals(vault)
     assert intervals["fast_debounce_seconds"] == 20.0
     assert intervals["slow_interval_seconds"] == 120.0
+    assert "mem0_sync_interval_seconds" not in intervals
 
     # Path filter edge cases including exports/ and hidden files
     assert is_watched_markdown_path(docs, "") is False
@@ -353,18 +354,12 @@ def test_watcher_edge_cases_and_watchdog_fallback(tmp_path: Path, monkeypatch: p
         errors_seen.append("slow")
         raise RuntimeError("slow fail")
 
-    def bad_mem0():
-        errors_seen.append("mem0")
-        raise RuntimeError("mem0 fail")
-
     w = VaultWatcher(
         vault_root=vault,
         on_fast_sync=bad_fast,
         on_slow_fuse=bad_slow,
         fast_debounce_seconds=0.05,
         slow_interval_seconds=0.1,
-        on_mem0_sync=bad_mem0,
-        mem0_sync_interval_seconds=0.1,
         use_watchdog=True,
         poll_interval=0.1,
     )
@@ -373,7 +368,7 @@ def test_watcher_edge_cases_and_watchdog_fallback(tmp_path: Path, monkeypatch: p
     try:
         assert w.backend == "polling"
         (docs / "a.md").write_text("# A\n", encoding="utf-8")
-        assert _wait_until(lambda: {"fast", "slow", "mem0"}.issubset(set(errors_seen)), timeout=3.0)
+        assert _wait_until(lambda: {"fast", "slow"}.issubset(set(errors_seen)), timeout=3.0)
         # Stale generation check does not fire
         w._fire_fast_sync(expected_gen=-1)
     finally:

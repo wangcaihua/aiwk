@@ -1,4 +1,4 @@
-"""Offline unit tests for aiwiki.embeddings and aiwiki.llm."""
+"""Offline unit tests for aiwiki.config, aiwiki.embeddings, and aiwiki.llm."""
 
 import asyncio
 import math
@@ -8,7 +8,7 @@ import httpx
 import pytest
 from openai import APIError
 
-from aiwiki import embeddings, llm
+from aiwiki import config, embeddings, llm
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +240,7 @@ def test_online_chat_text_success_and_errors(monkeypatch: pytest.MonkeyPatch) ->
         asyncio.run(llm.chat_text("s", "u"))
 
 
-def test_client_constructors_offline() -> None:
+def test_client_constructors_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     # Constructing OpenAI/AsyncOpenAI clients does not perform network IO
     with llm.sync_client() as c:
         assert c is not None
@@ -250,3 +250,12 @@ def test_client_constructors_offline() -> None:
             assert ac is not None
 
     asyncio.run(_check_async())
+
+    # Verify aiwiki.config helpers and envcfg backwards-compatibility re-export
+    import envcfg
+
+    assert envcfg.embed_dims == config.embed_dims
+    monkeypatch.setenv("AIWIKI_TEST_INT", "not-an-int")
+    assert config._parse_int_env("AIWIKI_TEST_INT", default=512) == 512
+    monkeypatch.setenv("AIWIKI_TEST_INT", "1024")
+    assert config._parse_int_env("AIWIKI_TEST_INT", default=512) == 1024

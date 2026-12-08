@@ -7,7 +7,7 @@ from typing import Any
 
 from openai import APIError, AsyncOpenAI, OpenAI
 
-from envcfg import api_key, base_url, llm_model
+from aiwiki.config import api_key, base_url, llm_model
 
 
 def _provider() -> str:

@@ -11,9 +11,15 @@ from typing import Any
 import pytest
 
 from aiwiki.search_index import WikiSearchIndex
-from aiwiki.slow_track import SlowTrackEngine
+from aiwiki.slow_track import SlowTrackEngine, _default_llm_fuse, _should_use_live_llm
 from aiwiki.state_db import StateDB
 from aiwiki.sync_engine import SyncEngine
+
+
+@pytest.fixture(autouse=True)
+def _default_offline_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep all SlowTrackEngine tests deterministic & zero-network unless explicitly testing live LLM."""
+    monkeypatch.setenv("AIWIKI_LLM_PROVIDER", "echo")
 
 
 def _git(vault: Path, *args: str) -> str:
@@ -603,6 +609,274 @@ def test_slow_track_rename_rewrites_wiki_links_and_flattens_summaries(tmp_path: 
         )
         res_noop = slow.process_pending(explain=False)
         assert res_noop["repaired_wiki"] == []
+    finally:
+        idx.close()
+        db.close()
+
+
+def test_find_wiki_targets_ignores_entities_and_creates_topic_page(tmp_path: Path):
+    """Fine-grained wiki/entities/*.md pages must NEVER be chosen as fusion targets or block new wiki/topics/*.md creation."""
+    vault, db, idx, sync_engine, slow = _setup_git_vault(tmp_path, llm_fn=None, relevance_threshold=0.35)
+    try:
+        # Pre-populate a matching fine-grained entity page under wiki/entities/
+        entity_file = vault / "docs" / "wiki" / "entities" / "flashattention.md"
+        original_entity = (
+            "---\n"
+            "title: FlashAttention\n"
+            "zone: wiki\n"
+            "kind: entity\n"
+            "entity_type: method\n"
+            "status: active\n"
+            "---\n\n"
+            "# FlashAttention\n\n"
+            "FlashAttention tiles attention in SRAM to avoid HBM bandwidth bottlenecks.\n"
+        )
+        entity_file.write_text(original_entity, encoding="utf-8")
+        _git(vault, "add", "docs/wiki/entities/flashattention.md")
+        _git(vault, "commit", "-m", "seed flashattention entity")
+        sync_engine.sync()
+
+        # _find_wiki_targets directly returns empty because only wiki/entities/ matches
+        assert slow._find_wiki_targets("FlashAttention SRAM HBM attention") == []
+
+        # Adding a note about FlashAttention must create wiki/topics/* instead of mutating wiki/entities/flashattention.md
+        note_file = vault / "docs" / "notes" / "flashattention-study.md"
+        note_file.write_text(
+            "# FlashAttention Study\n\n"
+            "## Kernel Analysis\n"
+            "FlashAttention tiles attention blocks in SRAM to minimize HBM reads and writes.\n",
+            encoding="utf-8",
+        )
+        sync_engine.sync()
+
+        res = slow.process_pending(explain=True)
+        assert res["updated_wiki"] == []
+        assert len(res["created_topics"]) == 1
+        created_topic = res["created_topics"][0]
+        assert created_topic.startswith("wiki/topics/")
+        assert (vault / "docs" / created_topic).is_file()
+        # Entity card must remain 100% untouched
+        assert entity_file.read_text(encoding="utf-8") == original_entity
+
+        # Now that wiki/topics/<slug>.md exists, _find_wiki_targets selects the topic page (never the entity page)
+        targets = slow._find_wiki_targets("FlashAttention SRAM HBM attention")
+        target_paths = [p for p, _ in targets]
+        assert created_topic in target_paths
+        assert all(not p.startswith("wiki/entities/") for p in target_paths)
+    finally:
+        idx.close()
+        db.close()
+
+
+def test_should_use_live_llm_and_default_llm_fuse_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify _should_use_live_llm gating and _default_llm_fuse across create_topic, merge, non-conflicting/conflicting patch, and exception fallback."""
+    import aiwiki.llm as aiwiki_llm
+
+    # 1. _should_use_live_llm gating checks provider and API_KEY
+    monkeypatch.setenv("API_KEY", "sk-live-test")
+    for disabled in ("echo", "ECHO", "none", "off", "0"):
+        monkeypatch.setenv("AIWIKI_LLM_PROVIDER", disabled)
+        assert _should_use_live_llm() is False
+
+    monkeypatch.setenv("AIWIKI_LLM_PROVIDER", "")
+    assert _should_use_live_llm() is True
+
+    monkeypatch.setenv("API_KEY", "   ")
+    assert _should_use_live_llm() is False
+    monkeypatch.delenv("API_KEY", raising=False)
+    assert _should_use_live_llm() is False
+
+    # Enable live-LLM branch with mocked aiwiki.llm.chat_json
+    monkeypatch.setenv("AIWIKI_LLM_PROVIDER", "")
+    monkeypatch.setenv("API_KEY", "sk-live-test")
+
+    chat_calls: list[tuple[str, str]] = []
+    mode_behavior = {"patch_mode": "clean"}
+
+    def fake_chat_json(system: str, user: str, temperature: float = 0.2) -> dict[str, Any]:
+        chat_calls.append((system, user))
+        if "主题架构师" in system:
+            # Intentionally omit ## 来源 link to test provenance link guarantee as well
+            return {
+                "title": "FlashAttention 机制综述",
+                "content": (
+                    "# FlashAttention 机制综述\n\n"
+                    "## 概述\n\n"
+                    "利用片上 SRAM 分块在线计算精确注意力。\n\n"
+                    "## 在线 Softmax 与复杂度\n\n"
+                    "空间复杂度从 $O(N^2)$ 降至 $O(N)$，H100 算力利用率达 85%。\n\n"
+                    "| 版本 | 利用率 |\n"
+                    "| --- | --- |\n"
+                    "| FA-2 | 70% |\n"
+                    "| FA-3 | 85% |\n"
+                ),
+            }
+        if mode_behavior["patch_mode"] == "error":
+            raise RuntimeError("simulated LLM outage")
+        if "human_edited=True" in user and mode_behavior["patch_mode"] == "conflict":
+            return {
+                "conflict": True,
+                "conflict_note": "新实验声称 block_size=64 最优，与人工锁定的 block_size=16 结论直接矛盾。",
+            }
+        if "human_edited=True" in user:
+            return {
+                "conflict": False,
+                "content": (
+                    "---\ntitle: FlashAttention 机制综述\nzone: wiki\nkind: topic\nstatus: active\n---\n\n"
+                    "# FlashAttention 机制综述\n\n"
+                    "## 概述\n\n"
+                    "利用片上 SRAM 分块在线计算精确注意力，并支持 FP8 低精度异步流水线。\n\n"
+                    "## 人工调优经验\n\n"
+                    "HUMAN INSIGHT: 线上推理固定 block_size=16 以保障 P99 尾延迟。\n\n"
+                    "## 演进记录\n\n"
+                    "- 2026-12-08：补充 FP8 异步流水线吞吐结论（[FA3 FP8](../../notes/fa3-fp8.md)）。\n"
+                ),
+            }
+        # merge mode (human_edited=False)
+        return {
+            "conflict": False,
+            "content": (
+                "---\ntitle: FlashAttention 机制综述\nzone: wiki\nkind: topic\nstatus: active\n---\n\n"
+                "# FlashAttention 机制综述\n\n"
+                "## 概述\n\n"
+                "利用片上 SRAM 分块在线计算精确注意力。\n\n"
+                "## 在线 Softmax 与复杂度\n\n"
+                "最新实测 H100 利用率提升至 88%（取代早期 85% 数据）。\n\n"
+                "## 演进记录\n\n"
+                "- 2026-12-08：H100 利用率由 85% 更新为 88%（[FA3 Update](../../notes/fa3-update.md)）。\n"
+            ),
+        }
+
+    monkeypatch.setattr(aiwiki_llm, "chat_json", fake_chat_json)
+
+    vault, db, idx, sync_engine, slow = _setup_git_vault(tmp_path, llm_fn=None, relevance_threshold=0.35)
+    try:
+        # 2. create_topic via _default_llm_fuse
+        note1 = vault / "docs" / "notes" / "fa3-init.md"
+        note1.write_text(
+            "# FA3 Init\n\n## Details\nFlashAttention SRAM HBM tiling with $O(N)$ memory.\n",
+            encoding="utf-8",
+        )
+        sync_engine.sync()
+        res_create = slow.process_pending(explain=True)
+        assert len(res_create["created_topics"]) == 1
+        topic_rel = res_create["created_topics"][0]
+        topic_file = vault / "docs" / topic_rel
+        created_md = topic_file.read_text(encoding="utf-8")
+        assert "zone: wiki" in created_md
+        assert "kind: topic" in created_md
+        assert "status: active" in created_md
+        assert "## 概述" in created_md
+        assert "## 在线 Softmax 与复杂度" in created_md
+        assert "$O(N^2)$" in created_md
+        assert "| FA-3 | 85% |" in created_md
+        assert "## 来源" in created_md
+        assert "../../notes/fa3-init.md" in created_md
+
+        # 3. merge via _default_llm_fuse (human_edited=False)
+        note2 = vault / "docs" / "notes" / "fa3-update.md"
+        note2.write_text(
+            "# FA3 Update\n\n## Bench\nFlashAttention SRAM HBM utilization reached 88%.\n",
+            encoding="utf-8",
+        )
+        sync_engine.sync()
+        res_merge = slow.process_pending(explain=True)
+        assert topic_rel in res_merge["updated_wiki"]
+        assert res_merge["conflicts"] == []
+        merged_md = topic_file.read_text(encoding="utf-8")
+        assert "88%" in merged_md
+        assert "## 演进记录" in merged_md
+
+        # 4. non-conflicting patch via _default_llm_fuse (human_edited=True, conflict=False)
+        human_text = "\n## 人工调优经验\n\nHUMAN INSIGHT: 线上推理固定 block_size=16 以保障 P99 尾延迟。\n"
+        topic_file.write_text(merged_md.rstrip() + "\n" + human_text, encoding="utf-8")
+        note3 = vault / "docs" / "notes" / "fa3-fp8.md"
+        note3.write_text(
+            "# FA3 FP8\n\n## Quant\nFlashAttention SRAM HBM supports FP8 quantization.\n",
+            encoding="utf-8",
+        )
+        sync_engine.sync()
+        res_patch_ok = slow.process_pending(explain=True)
+        assert topic_rel in res_patch_ok["updated_wiki"]
+        assert res_patch_ok["conflicts"] == []
+        patched_md = topic_file.read_text(encoding="utf-8")
+        assert "HUMAN INSIGHT: 线上推理固定 block_size=16" in patched_md
+        assert "FP8 低精度异步流水线" in patched_md
+        assert "> [!WARNING] 待合并冲突" not in patched_md
+
+        # 5. conflicting patch via _default_llm_fuse (human_edited=True, conflict=True)
+        topic_file.write_text(
+            patched_md.rstrip() + "\n人工补充：严禁改成 64。\n",
+            encoding="utf-8",
+        )
+        mode_behavior["patch_mode"] = "conflict"
+        note4 = vault / "docs" / "notes" / "fa3-conflict.md"
+        note4.write_text(
+            "# FA3 Conflict\n\n## Block\nFlashAttention SRAM HBM requires block_size=64.\n",
+            encoding="utf-8",
+        )
+        sync_engine.sync()
+        res_patch_conflict = slow.process_pending(explain=True)
+        assert topic_rel in res_patch_conflict["conflicts"]
+        conflict_md = topic_file.read_text(encoding="utf-8")
+        assert "人工补充：严禁改成 64。" in conflict_md
+        assert "> [!WARNING] 待合并冲突" in conflict_md
+        assert "block_size=64" in conflict_md
+
+        # 6. LLM exception falls back safely without crashing daemon across create_topic, merge, and patch
+        mode_behavior["patch_mode"] = "error"
+        c_fb, is_conf_m, _ = slow._invoke_llm(
+            {
+                "mode": "merge",
+                "human_edited": False,
+                "source_path": "notes/fa3-update.md",
+                "source_title": "FA3 Update",
+                "source_content": "# FA3\nBody",
+                "target_path": topic_rel,
+                "target_title": "FlashAttention",
+                "existing_content": merged_md,
+                "changes_summary": "fallback summary",
+            }
+        )
+        assert is_conf_m is False and c_fb is not None and "fallback summary" in c_fb
+
+        c_p, is_conf_p, note_p = slow._invoke_llm(
+            {
+                "mode": "patch",
+                "human_edited": True,
+                "source_path": "notes/fa3-update.md",
+                "source_title": "FA3 Update",
+                "source_content": "# FA3\nBody",
+                "target_path": topic_rel,
+                "target_title": "FlashAttention",
+                "existing_content": conflict_md,
+                "changes_summary": "patch fallback",
+            }
+        )
+        assert c_p is None and is_conf_p is True and "simulated LLM outage" in note_p
+        assert len(chat_calls) >= 5
+
+        # Direct unit check of _default_llm_fuse when H1 / ## 概述 are missing from LLM response
+        monkeypatch.setattr(
+            aiwiki_llm,
+            "chat_json",
+            lambda s, u, temperature=0.2: {"title": "Auto Heading", "content": "Plain body with $E=mc^2$."},
+        )
+        synthesized = _default_llm_fuse(
+            {
+                "mode": "create_topic",
+                "source_path": "notes/rel.md",
+                "source_title": "Relativity",
+                "source_content": "Mass energy equivalence $E=mc^2$.",
+                "target_path": "wiki/topics/relativity.md",
+            }
+        )
+        assert isinstance(synthesized, str)
+        assert "# Auto Heading" in synthesized
+        assert "## 概述" in synthesized
+        assert "../../notes/rel.md" in synthesized
     finally:
         idx.close()
         db.close()

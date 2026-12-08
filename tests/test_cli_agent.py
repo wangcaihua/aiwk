@@ -683,14 +683,19 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     r_lint = runner.invoke(app, ["lint", "-o", str(vault)])
     assert r_lint.exit_code == 0 and "Lint 完成" in r_lint.output
 
-    # export feishu validation error & human output (mocked daemon_request)
-    assert runner.invoke(app, ["export", "feishu", "-o", str(vault)]).exit_code != 0
+    # Decoupled export feishu & import -t mem0 portable reference outputs (zero daemon call)
+    assert runner.invoke(app, ["export", "feishu", "--file", "a.md", "--topic", "t", "-o", str(vault)]).exit_code != 0
+    r_ef = runner.invoke(app, ["export", "feishu", "--file", "docs/a.md", "-o", str(vault)])
+    assert r_ef.exit_code == 0 and "export-feishu.md" in r_ef.output
+    r_ef_ref = runner.invoke(app, ["export", "feishu", "--show-ref", "-o", str(vault)])
+    assert r_ef_ref.exit_code == 0 and len(r_ef_ref.output) > 20
+    r_im_mem0 = runner.invoke(app, ["import", "-t", "mem0", "-o", str(vault)])
+    assert r_im_mem0.exit_code == 0 and "import-mem0.md" in r_im_mem0.output
+
     monkeypatch.setattr(
         cli_mod,
         "_daemon_call",
         lambda *a, **kw: {
-            "mode": "file", "action": "create", "doc_token": "tok1", "url": "https://feishu.cn/x",
-            "total_memories": 2, "new_memories": 1, "created_entities": ["e1"], "updated_entities": [], "evolution_entries": 0,
             "ok": True, "issues": [], "summary": {"total_docs": 1, "errors": 0, "warnings": 0, "broken_links": 0, "fixed_links": 0},
             "semantic": {
                 "stale_pages": [{"wiki_path": "w.md", "upstream_path": "s.md", "wiki_updated_at": "2026-01-01", "upstream_updated_at": "2026-02-01"}],
@@ -700,8 +705,6 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
             "events": ["skip-non-dict", {"source_path": "n.md", "action": "update", "targets": ["w.md"], "reason": "ok"}],
         },
     )
-    assert runner.invoke(app, ["export", "feishu", "--file", "docs/a.md", "-o", str(vault)]).exit_code == 0
-    assert runner.invoke(app, ["sync-memory", "-o", str(vault)]).exit_code == 0
     r_sem = runner.invoke(app, ["lint", "--semantic", "-o", str(vault)])
     assert r_sem.exit_code == 0 and "陈旧页面" in r_sem.output and "跨页事实矛盾" in r_sem.output
     r_fuse = runner.invoke(app, ["fuse", "--explain", "-o", str(vault)])
@@ -745,107 +748,32 @@ def test_cli_human_outputs_error_paths_and_daemon_subcommands(
     assert p_mcp_nob["page_count"] == 2
 
 
-def test_cli_legacy_commands_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cover legacy CLI commands (init, outline, sample, generate, serve, vault, index) offline."""
+def test_cli_init_serve_and_vault_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover init, snippet helper, serve,vault, and removed legacy commands rejection offline."""
     import subprocess as sp
 
     from aiwiki import builder as builder_mod
     from aiwiki import cli as cli_mod
-    from aiwiki import generator as gen_mod
-    from aiwiki import outline as outline_mod
-    from aiwiki import review as review_mod
-    from aiwiki import search_index as si_mod
-    from aiwiki import sources as sources_mod
-    from aiwiki.review import ReviewResult, Verdict
-    from aiwiki.sources import ContextBundle
+    from aiwiki import mcp_server as mcp_mod
 
-    out = tmp_path / "legacy_wiki"
+    out = tmp_path / "offline_wiki"
 
-    # init
-    r_init = runner.invoke(app, ["init", "-o", str(out)])
+    # init --no-daemon
+    r_init = runner.invoke(app, ["init", "--no-daemon", "-o", str(out)])
     assert r_init.exit_code == 0
 
-    # _load_bundle missing error
-    with pytest.raises(Exception):
-        cli_mod._load_bundle(out)
+    # Removed legacy commands must no longer be registered
+    for removed_cmd in ("outline", "sample", "generate", "index", "sync-memory"):
+        assert runner.invoke(app, [removed_cmd]).exit_code != 0
+
+    # MCP server exposes only the 10 pure core tools (no sync_memory / export_feishu)
+    assert not hasattr(mcp_mod, "wiki_sync_memory")
+    assert not hasattr(mcp_mod, "wiki_export_feishu")
 
     # _make_snippet long text with match and without match
     long_txt = "x " * 120 + "FlashAttention kernel " + "y " * 120
     assert "FlashAttention" in cli_mod._make_snippet(long_txt, "FlashAttention")
     assert cli_mod._make_snippet(long_txt, "notfound").endswith("…")
-
-    bundle = ContextBundle(topic="LLM Infra", docs=[], memories=[])
-    outline_data = {"topic": "LLM Infra", "pages": [{"slug": "index", "title": "Home", "summary": "s", "sections": ["Intro"]}]}
-
-    approve_rev = ReviewResult(
-        stage="outline",
-        round_index=0,
-        verdicts=[Verdict(persona="架构师", approve=True, confidence=0.9, evidence=["ok"])],
-    )
-    reject_rev = ReviewResult(
-        stage="outline",
-        round_index=0,
-        verdicts=[Verdict(persona="架构师", approve=False, confidence=0.9, evidence=["bad"])],
-    )
-
-    monkeypatch.setattr(sources_mod, "build_bundle", lambda *a, **kw: bundle)
-    monkeypatch.setattr(outline_mod, "generate_outline", lambda b: outline_data)
-    monkeypatch.setattr(outline_mod, "revise_outline", lambda b, o, fb: outline_data)
-    monkeypatch.setattr(review_mod, "append_review_log", lambda *a, **kw: None)
-
-    # outline --no-llm-review (reject once then approve)
-    human_seq = iter([False, True])
-    monkeypatch.setattr(outline_mod, "review_outline", lambda p: next(human_seq))
-    assert runner.invoke(app, ["outline", "-t", "LLM Infra", "--no-llm-review", "-o", str(out)]).exit_code == 0
-
-    # outline --llm-review (reject -> redo -> auto approve)
-    panel_seq = iter([reject_rev, approve_rev])
-    async def fake_panel_outline(*a, **kw):
-        return next(panel_seq)
-
-    monkeypatch.setattr(review_mod, "review_outline", fake_panel_outline)
-    assert runner.invoke(app, ["outline", "-t", "LLM Infra", "--max-redos", "1", "-o", str(out)]).exit_code == 0
-
-    # outline --llm-review escalating to human gate (reject once, then approve)
-    async def always_reject(*a, **kw):
-        return reject_rev
-
-    monkeypatch.setattr(review_mod, "review_outline", always_reject)
-    h_seq2 = iter([False, True])
-    monkeypatch.setattr(outline_mod, "review_outline", lambda p: next(h_seq2))
-    assert runner.invoke(app, ["outline", "-t", "LLM Infra", "--max-redos", "0", "--max-rounds", "2", "-o", str(out)]).exit_code == 0
-
-    # outline --llm-review exhausting human rounds -> exit non-zero
-    monkeypatch.setattr(outline_mod, "review_outline", lambda p: False)
-    assert runner.invoke(app, ["outline", "-t", "LLM Infra", "--max-redos", "0", "--max-rounds", "1", "-o", str(out)]).exit_code != 0
-
-    # generate before sample approved -> error
-    assert runner.invoke(app, ["generate", "-o", str(out)]).exit_code != 0
-
-    # sample --no-llm-review
-    async def fake_gen_sample(o, b, out_dir, fb=None):
-        p = out_dir / "docs" / "index.md"
-        p.write_text("# Home\n", encoding="utf-8")
-        return p
-
-    monkeypatch.setattr(gen_mod, "generate_sample", fake_gen_sample)
-    monkeypatch.setattr(cli_mod.typer, "confirm", lambda *a, **kw: True)
-    assert runner.invoke(app, ["sample", "--no-llm-review", "-o", str(out)]).exit_code == 0
-
-    # sample --llm-review (reject -> redo -> escalate human approve)
-    async def fake_rev_sample(*a, **kw):
-        return reject_rev
-
-    monkeypatch.setattr(review_mod, "review_sample", fake_rev_sample)
-    assert runner.invoke(app, ["sample", "--max-redos", "1", "-o", str(out)]).exit_code == 0
-
-    # generate success
-    async def fake_gen_rest(*a, **kw):
-        return None
-
-    monkeypatch.setattr(gen_mod, "generate_rest", fake_gen_rest)
-    monkeypatch.setattr(builder_mod, "write_mkdocs_yml", lambda o, t, d: o / "mkdocs.yml")
-    assert runner.invoke(app, ["generate", "-o", str(out)]).exit_code == 0
 
     # serve missing mkdocs.yml vs present
     assert runner.invoke(app, ["serve", "-o", str(tmp_path / "empty")]).exit_code != 0
@@ -861,6 +789,7 @@ def test_cli_legacy_commands_offline(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert runner.invoke(app, ["vault", "-o", str(out)]).exit_code == 0
 
     calls_open = {"n": 0}
+
     def open_fallback(*a, **kw):
         calls_open["n"] += 1
         if calls_open["n"] == 1:
@@ -875,14 +804,3 @@ def test_cli_legacy_commands_offline(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(cli_mod.subprocess, "run", open_both_fail)
     assert runner.invoke(app, ["vault", "-o", str(out)]).exit_code != 0
-
-    # index command routes through daemon POST /sync to avoid Qdrant lock contention
-    sync_calls: list[dict[str, Any]] = []
-
-    def fake_run_daemon(ctx, output, endpoint, payload, *, json_out, no_auto_start):
-        sync_calls.append({"endpoint": endpoint, "payload": payload})
-        return {"created": ["a.md"], "updated": [], "dense_embedded_chunks": 2, "scanned": 1}
-
-    monkeypatch.setattr(cli_mod, "_run_daemon_command", fake_run_daemon)
-    assert runner.invoke(app, ["index", "-o", str(out), "--rebuild"]).exit_code == 0
-    assert sync_calls == [{"endpoint": "/sync", "payload": {"full": True, "dry_run": False, "explain": False}}]

@@ -234,6 +234,55 @@ def test_health_does_not_block_during_long_write_lock(tmp_path: Path) -> None:
         t.join(timeout=3.0)
 
 
+def test_search_does_not_block_while_write_lock_is_held(tmp_path: Path) -> None:
+    """DaemonService.search() must complete immediately while another thread holds _write_lock."""
+    from aiwiki.daemon.service import DaemonService
+
+    vault = tmp_path / "vault_search_nonblock"
+    (vault / "docs").mkdir(parents=True)
+
+    class StubSearchIndex:
+        def search(
+            self,
+            query: str,
+            *,
+            mode: str = "hybrid",
+            scope: str = "all",
+            top_k: int = 5,
+            threshold: float = 0.35,
+            explain: bool = False,
+        ) -> list[dict[str, Any]]:
+            return [{"score": 0.99, "payload": {"doc_path": "wiki/topics/fast.md", "title": query}}]
+
+        def close(self) -> None:
+            pass
+
+    svc = DaemonService(vault)
+    svc._search_index = StubSearchIndex()
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_write_lock() -> None:
+        with svc._write_lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_write_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=2.0)
+    try:
+        t0 = time.monotonic()
+        res = svc.search("FlashAttention", mode="hybrid", scope="wiki", top_k=3)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.2, f"service.search() blocked for {elapsed:.3f}s while _write_lock was held"
+        assert res["hits"][0]["payload"]["doc_path"] == "wiki/topics/fast.md"
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+        svc.close()
+
+
 def test_daemon_http_error_paths_and_logger_isolation(tmp_path: Path) -> None:
     """Cover 404/400/500 HTTP paths, logger basename isolation, and idempotent cleanup/close."""
     vault_a = tmp_path / "a" / "vault"
@@ -360,11 +409,9 @@ def test_daemon_client_and_server_edge_cases(tmp_path: Path, monkeypatch: pytest
     assert normalize_doc_rel_path(vault, "./docs/wiki/a.md") == "wiki/a.md"
     assert normalize_doc_rel_path(vault, str((vault / "docs" / "notes" / "b.md").resolve())) == "notes/b.md"
 
-    # DaemonService export_feishu validation & idempotent close
+    # DaemonService pending_impacts_count & idempotent close
     svc = DaemonService(vault)
     assert svc.pending_impacts_count() == 0
-    with pytest.raises(ValueError, match="exactly one"):
-        svc.export_feishu(file_path=None, topic=None)
     svc.close()
     svc.close()  # idempotent
 
@@ -403,9 +450,23 @@ def test_daemon_service_lazy_getters_and_server_helpers(
         assert svc._get_search_index() is not None
         assert svc._get_sync_engine() is not None
         assert svc._get_slow_track() is not None
-        assert svc._get_mem0_syncer() is not None
-        assert svc._get_feishu_exporter() is not None
         assert svc.pending_impacts_count() == 0
+
+        # pending_impacts_count supports both count_pending_impacts and list_pending_impacts fallback
+        class ListOnlyDB:
+            def list_pending_impacts(self, status: str = "pending") -> list[int]:
+                return [1, 2, 3]
+
+        class CountDB:
+            def count_pending_impacts(self, status: str = "pending") -> int:
+                return 7
+
+        orig_db = svc._state_db
+        svc._state_db = ListOnlyDB()
+        assert svc.pending_impacts_count() == 3
+        svc._state_db = CountDB()
+        assert svc.pending_impacts_count() == 7
+        svc._state_db = orig_db
 
         # links list fallback
         monkeypatch.setattr(svc._state_db, "get_neighbors", lambda *a, **kw: [{"path": "x.md"}])

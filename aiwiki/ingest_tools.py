@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import posixpath
 import re
 import urllib.parse
 import urllib.request
@@ -16,18 +15,26 @@ from pathlib import Path
 from typing import Any
 
 from aiwiki.markdown import normalize_math
-from aiwiki.parser import render_frontmatter, split_frontmatter
-from aiwiki.vault_ops import relative_md_link
+from aiwiki.parser import (
+    ATTACHMENT_EXTS,
+    EXTERNAL_SCHEMES,
+    IGNORED_DIRS,
+    VALID_ZONES,
+    infer_zone,
+    normalize_rel_path,
+    render_frontmatter,
+    resolve_relative_path,
+    sha256_text,
+    split_frontmatter,
+)
+from aiwiki.vault_ops import atomic_write_text, relative_md_link, resolve_vault_doc_path
 
-VALID_ZONES = {"wiki", "notes", "sources"}
 VALID_KINDS = {"topic", "entity", "note", "paper", "feishu", "web", "memory"}
 VALID_ENTITY_TYPES = {"concept", "method", "model", "project", "person", "decision", "paper"}
 VALID_STATUSES = {"active", "draft", "archived"}
 
-_IGNORED_DIRS = {".obsidian", "attachments", "stylesheets", "exports"}
+_IGNORED_DIRS = IGNORED_DIRS
 
-_H1_RE = re.compile(r"^#[ \t]+(.+?)[ \t]*$", re.MULTILINE)
-_H2_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _TABLE_PIPE_WIDTH_RE = re.compile(r"!\[[^\]]*\|\s*\d+[^\]]*\]\([^)]+\)")
@@ -257,9 +264,23 @@ def parse_pdf(vault_root: Path, path_or_url: str, bucket: str | None = None) -> 
 # ---------------------------------------------------------------------------
 
 
+def _record_wiki_ai_sha(state_db: Any | None, rel_path: str, sha: str) -> None:
+    """Sync `last_ai_sha256` (or pending cursor before initial sync) for AI-written wiki/ files."""
+    if state_db is None:
+        return
+    if (
+        hasattr(state_db, "get_document")
+        and hasattr(state_db, "set_last_ai_sha256")
+        and state_db.get_document(rel_path) is not None
+    ):
+        state_db.set_last_ai_sha256(rel_path, sha)
+    elif hasattr(state_db, "set_cursor"):
+        state_db.set_cursor(f"pending_ai_sha:{rel_path}", sha)
+
+
 def _resolve_write_target(vault_root: Path, zone: str, slug: str) -> tuple[Path, str, str]:
     """Return (abs_path, rel_path_from_docs, canonical_zone)."""
-    zone_clean = zone.strip().strip("/")
+    zone_clean = normalize_rel_path(zone)
     sub_prefix = ""
     if zone_clean in ("wiki/topics", "wiki/entities"):
         canonical_zone = "wiki"
@@ -269,8 +290,11 @@ def _resolve_write_target(vault_root: Path, zone: str, slug: str) -> tuple[Path,
     else:
         raise ValueError(f"Invalid zone {zone!r}; must be one of wiki, notes, sources (or wiki/topics, wiki/entities)")
 
-    slug_clean = slug.strip().strip("/")
-    if not slug_clean or ".." in Path(slug_clean).parts:
+    slug_raw = slug.strip().strip("/")
+    if not slug_raw or ".." in Path(slug_raw).parts:
+        raise ValueError(f"Invalid slug: {slug!r}")
+    slug_clean = normalize_rel_path(slug_raw)
+    if not slug_clean or slug_clean.startswith(".."):
         raise ValueError(f"Invalid slug: {slug!r}")
     if not slug_clean.endswith(".md"):
         slug_clean = f"{slug_clean}.md"
@@ -279,13 +303,7 @@ def _resolve_write_target(vault_root: Path, zone: str, slug: str) -> tuple[Path,
     if sub_prefix and not slug_clean.startswith(f"{sub_prefix}/"):
         parts.append(sub_prefix)
     parts.append(slug_clean)
-    rel_path = "/".join(parts)
-    abs_path = (vault_root / "docs" / rel_path).resolve()
-    docs_root = (vault_root / "docs").resolve()
-    try:
-        abs_path.relative_to(docs_root)
-    except ValueError as exc:
-        raise ValueError(f"Target path escapes docs/: {rel_path}") from exc
+    abs_path, rel_path = resolve_vault_doc_path(vault_root, "/".join(parts))
     return abs_path, rel_path, canonical_zone
 
 
@@ -369,12 +387,14 @@ def write_markdown(
     content: str,
     frontmatter: dict[str, Any] | None = None,
     patch: bool = False,
+    state_db: Any | None = None,
 ) -> dict[str, Any]:
     """Write or patch a Markdown document following AIWiki format conventions.
 
     - Merges frontmatter (existing -> content -> explicit frontmatter)
     - Normalizes math delimiters via aiwiki.markdown.normalize_math
     - Rejects illegal table |width or inline <img> inside Markdown tables
+    - Writes atomically via `atomic_write_text` and syncs `last_ai_sha256` on `wiki/` pages
     """
     vault = Path(vault_root).resolve()
     target, rel_path, canonical_zone = _resolve_write_target(vault, zone, slug)
@@ -413,40 +433,30 @@ def write_markdown(
 
     fm_block = render_frontmatter(merged_fm)
     final_text = f"{fm_block}\n{final_body}" if fm_block else final_body
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(final_text, encoding="utf-8")
+    atomic_write_text(target, final_text)
 
-    return {
+    sha = sha256_text(final_text)
+    if canonical_zone == "wiki":
+        _record_wiki_ai_sha(state_db, rel_path, sha)
+
+    result: dict[str, Any] = {
         "path": rel_path,
         "abs_path": str(target),
         "zone": canonical_zone,
         "slug": Path(rel_path).stem,
         "frontmatter": merged_fm,
-        "sha256": _sha256_bytes(final_text.encode("utf-8")),
+        "sha256": sha,
         "written": True,
         "patched": patch,
     }
+    if canonical_zone == "wiki":
+        result["ai_sha256"] = sha
+    return result
 
 
 def read_markdown(vault_root: Path, path: str, section: str | None = None) -> dict[str, Any]:
     """Read a full Markdown document or a specific H2 section."""
-    vault = Path(vault_root).resolve()
-    docs_root = (vault / "docs").resolve()
-
-    raw_p = path.strip().replace("\\", "/")
-    if raw_p.startswith("./"):
-        raw_p = raw_p[2:]
-    if raw_p.startswith("docs/"):
-        raw_p = raw_p[5:]
-
-    cand = Path(path)
-    if cand.is_absolute():
-        target = cand.resolve()
-        rel_path = target.relative_to(docs_root).as_posix()
-    else:
-        target = (docs_root / raw_p).resolve()
-        rel_path = target.relative_to(docs_root).as_posix()
-
+    target, rel_path = resolve_vault_doc_path(vault_root, path)
     if not target.is_file():
         raise FileNotFoundError(f"Document not found: {rel_path}")
 
@@ -517,15 +527,8 @@ def _norm_title(title: str) -> str:
     return re.sub(r"[\s_\-:：/\\.,，。()（）\[\]]+", "", title.lower())
 
 
-def _doc_zone(rel_path: str, fm: dict[str, Any]) -> str:
-    z = str(fm.get("zone") or "").strip().lower()
-    if z in VALID_ZONES:
-        return z
-    if rel_path.startswith("notes/"):
-        return "notes"
-    if rel_path.startswith("sources/"):
-        return "sources"
-    return "wiki"
+# Backward-compatible alias reusing aiwiki.parser.infer_zone
+_doc_zone = infer_zone
 
 
 def _doc_timestamp(meta: dict[str, Any]) -> tuple[str, float]:
@@ -580,7 +583,7 @@ def _run_semantic_lint(
     max_pairs: int = 20,
 ) -> dict[str, Any]:
     """Detect stale wiki pages (older than linked upstream notes/sources) and cross-page contradictions."""
-    zones = {p: _doc_zone(p, m["fm"]) for p, m in doc_meta.items()}
+    zones = {p: infer_zone(p, m["fm"]) for p, m in doc_meta.items()}
 
     # 1. Stale wiki pages relative to linked upstream sources/ or notes/
     stale_pages: list[dict[str, Any]] = []
@@ -708,7 +711,7 @@ def run_lint(
 
     doc_meta: dict[str, dict[str, Any]] = {}
     for abs_path in doc_files:
-        rel_path = abs_path.relative_to(docs_root).as_posix()
+        rel_path = normalize_rel_path(abs_path.relative_to(docs_root).as_posix())
         all_rel_paths.add(rel_path)
         inlink_counts.setdefault(rel_path, 0)
         text = abs_path.read_text(encoding="utf-8")
@@ -818,7 +821,6 @@ def run_lint(
         # 3. Markdown links & attachments
         stripped_body = _strip_code_fences(body)
         rewrites: list[tuple[str, str]] = []
-        src_dir = posixpath.dirname(rel_path)
 
         for m in _MD_LINK_RE.finditer(stripped_body):
             is_img = m.group(1) == "!"
@@ -826,24 +828,30 @@ def run_lint(
             if (
                 not raw_target
                 or raw_target.startswith("#")
-                or _is_url(raw_target)
-                or raw_target.startswith("mailto:")
+                or raw_target.lower().startswith(EXTERNAL_SCHEMES)
             ):
                 continue
 
             target_no_anchor, _, anchor = raw_target.partition("#")
-            target_decoded = urllib.parse.unquote(target_no_anchor)
-            resolved_posix = posixpath.normpath(
-                posixpath.join(src_dir, target_decoded) if src_dir else target_decoded
-            )
-            target_abs = (docs_root / resolved_posix).resolve()
+            target_clean = target_no_anchor.split("?", 1)[0].strip()
+            if not target_clean:
+                continue
+            target_decoded = urllib.parse.unquote(target_clean)
+            resolved_posix = resolve_relative_path(rel_path, raw_target)
+            ext = Path(target_decoded).suffix.lower()
 
-            is_attachment = is_img or "attachments/" in resolved_posix or (
-                Path(target_decoded).suffix.lower() not in ("", ".md")
+            is_attachment = (
+                is_img
+                or "attachments/" in (resolved_posix or target_decoded)
+                or ext in ATTACHMENT_EXTS
+                or ext not in ("", ".md")
             )
 
             if is_attachment:
-                if not target_abs.exists():
+                target_exists = (
+                    resolved_posix is not None and (docs_root / resolved_posix).resolve().exists()
+                )
+                if not target_exists:
                     missing_att_count += 1
                     issues.append(
                         {
@@ -857,12 +865,12 @@ def run_lint(
                 continue
 
             # Document link (exclude self-links from inlink counts)
-            if resolved_posix in all_rel_paths:
+            if resolved_posix is not None and resolved_posix in all_rel_paths:
                 if resolved_posix != rel_path:
                     inlink_counts[resolved_posix] = inlink_counts.get(resolved_posix, 0) + 1
                 resolved_edges.add((rel_path, resolved_posix))
                 continue
-            if f"{resolved_posix}.md" in all_rel_paths:
+            if resolved_posix is not None and f"{resolved_posix}.md" in all_rel_paths:
                 dst = f"{resolved_posix}.md"
                 if dst != rel_path:
                     inlink_counts[dst] = inlink_counts.get(dst, 0) + 1
@@ -933,7 +941,9 @@ def run_lint(
             for old_t, new_t in rewrites:
                 updated_text = updated_text.replace(f"]({old_t})", f"]({new_t})")
             if updated_text != text:
-                abs_path.write_text(updated_text, encoding="utf-8")
+                atomic_write_text(abs_path, updated_text)
+                if infer_zone(rel_path, fm) == "wiki":
+                    _record_wiki_ai_sha(state_db, rel_path, sha256_text(updated_text))
 
     # 5. Orphans (0 incoming links, excluding index.md)
     orphan_paths: list[str] = []

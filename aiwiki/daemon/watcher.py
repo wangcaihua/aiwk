@@ -13,7 +13,6 @@ from aiwiki.vault_ops import load_vault_config
 _WATCH_IGNORED_DIRS = {".obsidian", "attachments", "stylesheets", "exports"}
 DEFAULT_FAST_DEBOUNCE_SECONDS = 20.0
 DEFAULT_SLOW_INTERVAL_SECONDS = 900.0
-DEFAULT_MEM0_SYNC_INTERVAL_SECONDS = 86400.0
 
 
 def load_daemon_intervals(vault_root: Path) -> dict[str, float]:
@@ -22,7 +21,6 @@ def load_daemon_intervals(vault_root: Path) -> dict[str, float]:
     result = {
         "fast_debounce_seconds": DEFAULT_FAST_DEBOUNCE_SECONDS,
         "slow_interval_seconds": DEFAULT_SLOW_INTERVAL_SECONDS,
-        "mem0_sync_interval_seconds": DEFAULT_MEM0_SYNC_INTERVAL_SECONDS,
     }
     for key in list(result):
         if key in cfg and cfg[key] is not None:
@@ -57,8 +55,6 @@ class VaultWatcher:
         on_slow_fuse: Callable[[], Any],
         fast_debounce_seconds: float = DEFAULT_FAST_DEBOUNCE_SECONDS,
         slow_interval_seconds: float = DEFAULT_SLOW_INTERVAL_SECONDS,
-        on_mem0_sync: Callable[[], Any] | None = None,
-        mem0_sync_interval_seconds: float = DEFAULT_MEM0_SYNC_INTERVAL_SECONDS,
         use_watchdog: bool = True,
         poll_interval: float = 0.5,
         logger: logging.Logger | None = None,
@@ -67,10 +63,8 @@ class VaultWatcher:
         self.docs_dir = self.vault_root / "docs"
         self.on_fast_sync = on_fast_sync
         self.on_slow_fuse = on_slow_fuse
-        self.on_mem0_sync = on_mem0_sync
         self.fast_debounce_seconds = max(0.05, float(fast_debounce_seconds))
         self.slow_interval_seconds = float(slow_interval_seconds)
-        self.mem0_sync_interval_seconds = float(mem0_sync_interval_seconds)
         self.use_watchdog = use_watchdog
         self.poll_interval = max(0.1, float(poll_interval))
         self.logger = logger or logging.getLogger("aiwiki.watcher")
@@ -84,7 +78,6 @@ class VaultWatcher:
         self._observer: Any = None
         self._poll_thread: threading.Thread | None = None
         self._slow_thread: threading.Thread | None = None
-        self._mem0_thread: threading.Thread | None = None
 
     def _schedule_fast_sync(self) -> None:
         with self._timer_lock:
@@ -140,15 +133,6 @@ class VaultWatcher:
             except Exception as exc:
                 self.logger.warning("Scheduled slow-track fuse failed: %s", exc)
 
-    def _mem0_loop(self) -> None:
-        while not self._stop_event.wait(self.mem0_sync_interval_seconds):
-            if self.on_mem0_sync is None:
-                return
-            try:
-                self.on_mem0_sync()
-            except Exception as exc:
-                self.logger.warning("Scheduled mem0 sync failed: %s", exc)
-
     def start(self) -> None:
         if self.active:
             return
@@ -195,10 +179,6 @@ class VaultWatcher:
             self._slow_thread = threading.Thread(target=self._slow_loop, daemon=True)
             self._slow_thread.start()
 
-        if self.on_mem0_sync is not None and self.mem0_sync_interval_seconds > 0:
-            self._mem0_thread = threading.Thread(target=self._mem0_loop, daemon=True)
-            self._mem0_thread.start()
-
         self.active = True
 
     def stop(self) -> None:
@@ -215,7 +195,7 @@ class VaultWatcher:
             except Exception:
                 pass
             self._observer = None
-        for attr in ("_poll_thread", "_slow_thread", "_mem0_thread"):
+        for attr in ("_poll_thread", "_slow_thread"):
             thread = getattr(self, attr)
             if thread is not None and thread.is_alive():
                 thread.join(timeout=1.5)

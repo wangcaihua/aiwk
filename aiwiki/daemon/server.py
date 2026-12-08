@@ -95,8 +95,6 @@ def _make_handler_class(daemon_server: "DaemonServer") -> type[http.server.BaseH
             route_attrs: dict[str, str] = {
                 "/sync": "sync",
                 "/fuse": "fuse",
-                "/sync-memory": "sync_memory",
-                "/export/feishu": "export_feishu",
                 "/search": "search",
                 "/read": "read",
                 "/links": "links",
@@ -118,8 +116,6 @@ def _make_handler_class(daemon_server: "DaemonServer") -> type[http.server.BaseH
                     daemon_server.record_fast_sync()
                 elif self.path == "/fuse" and not payload.get("dry_run"):
                     daemon_server.record_slow_fuse()
-                elif self.path == "/sync-memory" and not payload.get("dry_run"):
-                    daemon_server.record_mem0_sync()
                 self._send_json(200, result)
             except (ValueError, FileNotFoundError, KeyError, TypeError) as exc:
                 daemon_server.logger.warning("Client error on %s: %s", self.path, exc)
@@ -140,7 +136,6 @@ class DaemonServer:
         service_factory: Callable[[Path], Any] | None = None,
         fast_debounce_seconds: float | None = None,
         slow_interval_seconds: float | None = None,
-        mem0_sync_interval_seconds: float | None = None,
         enable_watcher: bool = True,
         use_watchdog: bool = True,
     ) -> None:
@@ -162,11 +157,6 @@ class DaemonServer:
             if slow_interval_seconds is not None
             else float(cfg["slow_interval_seconds"])
         )
-        self.mem0_sync_interval_seconds = (
-            float(mem0_sync_interval_seconds)
-            if mem0_sync_interval_seconds is not None
-            else float(cfg["mem0_sync_interval_seconds"])
-        )
 
         self._cleanup_lock = threading.Lock()
         self._cleaned_up = False
@@ -174,7 +164,6 @@ class DaemonServer:
         self._watcher: VaultWatcher | None = None
         self.last_fast_sync_at: str | None = None
         self.last_slow_fuse_at: str | None = None
-        self.last_mem0_sync_at: str | None = None
 
         vault_key = hashlib.sha256(str(self.vault_root).encode("utf-8")).hexdigest()[:12]
         self.logger = logging.getLogger(f"aiwiki.daemon.{vault_key}.{os.getpid()}.{id(self)}")
@@ -195,9 +184,6 @@ class DaemonServer:
     def record_slow_fuse(self) -> None:
         self.last_slow_fuse_at = datetime.now(timezone.utc).isoformat()
 
-    def record_mem0_sync(self) -> None:
-        self.last_mem0_sync_at = datetime.now(timezone.utc).isoformat()
-
     def health_payload(self) -> dict[str, Any]:
         pending = 0
         if hasattr(self.service, "pending_impacts_count"):
@@ -216,7 +202,6 @@ class DaemonServer:
             "pending_impacts": pending,
             "last_fast_sync_at": self.last_fast_sync_at,
             "last_slow_fuse_at": self.last_slow_fuse_at,
-            "last_mem0_sync_at": self.last_mem0_sync_at,
         }
 
     def _on_watcher_fast_sync(self) -> None:
@@ -230,11 +215,6 @@ class DaemonServer:
         if pending > 0:
             self.service.fuse(dry_run=False, explain=False)
             self.record_slow_fuse()
-
-    def _on_watcher_mem0_sync(self) -> None:
-        if hasattr(self.service, "sync_memory"):
-            self.service.sync_memory(dry_run=False)
-            self.record_mem0_sync()
 
     def _write_pid_file(self) -> None:
         meta = {
@@ -268,8 +248,6 @@ class DaemonServer:
                     on_slow_fuse=self._on_watcher_slow_fuse,
                     fast_debounce_seconds=self.fast_debounce_seconds,
                     slow_interval_seconds=self.slow_interval_seconds,
-                    on_mem0_sync=self._on_watcher_mem0_sync,
-                    mem0_sync_interval_seconds=self.mem0_sync_interval_seconds,
                     use_watchdog=self.use_watchdog,
                     logger=self.logger,
                 )

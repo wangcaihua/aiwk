@@ -9,8 +9,7 @@ drives the product exactly like a user/agent would:
 
 Zero network is enforced via environment: deterministic offline providers
 (``AIWIKI_EMBED_PROVIDER=hash`` / ``AIWIKI_LLM_PROVIDER=echo``), a dead
-``BASE_URL`` and dead HTTP(S) proxies, ``HF_HUB_OFFLINE=1``, a mem0 JSON fixture
-(``AIWIKI_MEM0_FIXTURE``) and a fake ``lark-cli`` (``AIWIKI_LARK_CLI``).
+``BASE_URL`` and dead HTTP(S) proxies, and ``HF_HUB_OFFLINE=1``.
 
 The daemon is always stopped (and SIGKILLed as a last resort) in teardown.
 """
@@ -31,8 +30,6 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-E2E_DIR = Path(__file__).resolve().parent
-FAKE_LARK_SCRIPT = E2E_DIR / "fake_lark_cli.py"
 PYTHON = sys.executable
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -40,7 +37,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # only explicit CLI calls mutate derived state.
     "fast_debounce_seconds": 3600,
     "slow_interval_seconds": 0,
-    "mem0_sync_interval_seconds": 0,
 }
 
 _DEAD_ENDPOINT = "http://127.0.0.1:9"
@@ -67,24 +63,13 @@ class E2EVault:
 
     def __init__(self, base: Path) -> None:
         self.base = base.resolve()
+        self.base.mkdir(parents=True, exist_ok=True)
         self.root = self.base / "vault"
         self.docs = self.root / "docs"
         self.qdrant_path = self.base / "qdrant"
-        self.lark_log = self.base / "lark_calls.jsonl"
-        self.lark_state = self.base / "lark_state.json"
-        self.mem0_fixture = self.base / "mem0_fixture.json"
-        self.lark_wrapper = self.base / "bin" / "lark-cli"
-        self._make_lark_wrapper()
         self.env = self._build_env()
 
     # ------------------------------------------------------------------ setup
-    def _make_lark_wrapper(self) -> None:
-        self.lark_wrapper.parent.mkdir(parents=True, exist_ok=True)
-        self.lark_wrapper.write_text(
-            f'#!/bin/sh\nexec "{PYTHON}" "{FAKE_LARK_SCRIPT}" "$@"\n', encoding="utf-8"
-        )
-        self.lark_wrapper.chmod(0o755)
-
     def _build_env(self) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in _SCRUB_ENV}
         env.update(
@@ -95,10 +80,6 @@ class E2EVault:
                 "AIWIKI_LLM_PROVIDER": "echo",
                 "EMBED_DIMS": "256",
                 "AIWIKI_QDRANT_PATH": str(self.qdrant_path),
-                "AIWIKI_LARK_CLI": str(self.lark_wrapper),
-                "AIWIKI_FAKE_LARK_LOG": str(self.lark_log),
-                "AIWIKI_FAKE_LARK_STATE": str(self.lark_state),
-                "AIWIKI_MEM0_FIXTURE": str(self.mem0_fixture),
                 # Zero network: any accidental remote call fails fast.
                 "BASE_URL": f"{_DEAD_ENDPOINT}/v1",
                 "API_KEY": "e2e-offline-key",
@@ -118,7 +99,6 @@ class E2EVault:
                 "GIT_COMMITTER_NAME": "AIWiki E2E",
                 "GIT_COMMITTER_EMAIL": "e2e@aiwiki.local",
                 "GIT_CONFIG_NOSYSTEM": "1",
-                "MEM0_USER_ID": "e2e",
             }
         )
         return env
@@ -256,11 +236,6 @@ class E2EVault:
         if src_path is None:
             return self.query_db("SELECT * FROM links ORDER BY src_path, raw_target")
         return self.query_db("SELECT * FROM links WHERE src_path = ? ORDER BY raw_target", (src_path,))
-
-    def lark_calls(self) -> list[list[str]]:
-        if not self.lark_log.exists():
-            return []
-        return [json.loads(ln)["argv"] for ln in self.lark_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
     # ----------------------------------------------------------------- daemon
     def daemon_status(self) -> dict[str, Any]:

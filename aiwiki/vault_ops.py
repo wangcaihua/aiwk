@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,70 @@ _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 _CODE_FENCE_JSON_RE = re.compile(
     r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n?[ \t]*```", re.DOTALL | re.IGNORECASE
 )
+
+
+def atomic_write_text(path: Path | str, content: str, encoding: str = "utf-8") -> None:
+    """Atomically write `content` to `path` via sibling temporary file + fsync + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def resolve_vault_doc_path(vault_root: Path | str, raw_path: str) -> tuple[Path, str]:
+    """Resolve a user-supplied doc path to `(abs_target_under_docs, normalized_rel_path_from_docs)`.
+
+    Validates that the resolved path stays strictly inside `<vault_root>/docs/`.
+    """
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        raise ValueError(f"Invalid document path: {raw_path!r}")
+
+    vault = Path(vault_root).resolve()
+    docs_root = (vault / "docs").resolve()
+
+    cand = Path(raw_str)
+    if cand.is_absolute():
+        abs_target = cand.resolve()
+    else:
+        norm_p = raw_str.replace("\\", "/")
+        while norm_p.startswith("./"):
+            norm_p = norm_p[2:]
+        if norm_p == "docs":
+            norm_p = ""
+        elif norm_p.startswith("docs/"):
+            norm_p = norm_p[5:]
+        abs_target = (docs_root / norm_p).resolve()
+
+    try:
+        rel_posix = abs_target.relative_to(docs_root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"Document path escapes docs/: {raw_path!r}") from exc
+
+    if not rel_posix or rel_posix == ".":
+        raise ValueError(f"Document path must point to a file inside docs/: {raw_path!r}")
+
+    return abs_target, normalize_rel_path(rel_posix)
 
 
 def make_slug(text: str, default: str = "topic") -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 from pathlib import Path
@@ -30,23 +31,22 @@ def normalize_doc_rel_path(vault_root: Path, path: str) -> str:
 class DaemonService:
     """Production service owned exclusively by aiwiki-daemon.
 
-    Lazily initializes StateDB, WikiSearchIndex, SyncEngine, SlowTrackEngine,
-    Mem0SourceSyncer, and FeishuExporter so that Qdrant and SQLite write
-    connections live solely inside this single daemon process.
-    All mutating/index operations are serialized by `_write_lock`.
+    Lazily initializes StateDB, WikiSearchIndex, SyncEngine, and SlowTrackEngine
+    so that Qdrant and SQLite write connections live solely inside this single
+    daemon process. Mutating operations are serialized by `_write_lock`, while
+    read-only queries (`search`, `read`, `links`, `pending_impacts_count`) run
+    without blocking behind long-running write jobs.
     """
 
     def __init__(self, vault_root: Path) -> None:
         self.vault_root = Path(vault_root).resolve()
-        self._init_lock = threading.Lock()
+        self._init_lock = threading.RLock()
         self._write_lock = threading.RLock()
         self._closed = False
         self._state_db: Any = None
         self._search_index: Any = None
         self._sync_engine: Any = None
         self._slow_track: Any = None
-        self._mem0_syncer: Any = None
-        self._feishu_exporter: Any = None
 
     def _get_state_db(self) -> Any:
         if self._state_db is None:
@@ -70,49 +70,30 @@ class DaemonService:
 
     def _get_sync_engine(self) -> Any:
         if self._sync_engine is None:
-            from aiwiki.sync_engine import SyncEngine
+            with self._init_lock:
+                if self._sync_engine is None:
+                    from aiwiki.sync_engine import SyncEngine
 
-            self._sync_engine = SyncEngine(
-                vault_root=self.vault_root,
-                state_db=self._get_state_db(),
-                search_index=self._get_search_index(),
-            )
+                    self._sync_engine = SyncEngine(
+                        vault_root=self.vault_root,
+                        state_db=self._get_state_db(),
+                        search_index=self._get_search_index(),
+                    )
         return self._sync_engine
 
     def _get_slow_track(self) -> Any:
         if self._slow_track is None:
-            from aiwiki.slow_track import SlowTrackEngine
+            with self._init_lock:
+                if self._slow_track is None:
+                    from aiwiki.slow_track import SlowTrackEngine
 
-            self._slow_track = SlowTrackEngine(
-                vault_root=self.vault_root,
-                state_db=self._get_state_db(),
-                search_index=self._get_search_index(),
-                sync_engine=self._get_sync_engine(),
-            )
+                    self._slow_track = SlowTrackEngine(
+                        vault_root=self.vault_root,
+                        state_db=self._get_state_db(),
+                        search_index=self._get_search_index(),
+                        sync_engine=self._get_sync_engine(),
+                    )
         return self._slow_track
-
-    def _get_mem0_syncer(self) -> Any:
-        if self._mem0_syncer is None:
-            from aiwiki.mem0_source import Mem0SourceSyncer
-
-            self._mem0_syncer = Mem0SourceSyncer(
-                vault_root=self.vault_root,
-                state_db=self._get_state_db(),
-                search_index=self._get_search_index(),
-                sync_engine=self._get_sync_engine(),
-            )
-        return self._mem0_syncer
-
-    def _get_feishu_exporter(self) -> Any:
-        if self._feishu_exporter is None:
-            from aiwiki.feishu_export import FeishuExporter
-
-            self._feishu_exporter = FeishuExporter(
-                vault_root=self.vault_root,
-                state_db=self._get_state_db(),
-                search_index=self._get_search_index(),
-            )
-        return self._feishu_exporter
 
     def sync(self, full: bool = False, dry_run: bool = False, explain: bool = False) -> dict[str, Any]:
         with self._write_lock:
@@ -121,27 +102,6 @@ class DaemonService:
     def fuse(self, dry_run: bool = False, explain: bool = False) -> dict[str, Any]:
         with self._write_lock:
             return self._get_slow_track().process_pending(dry_run=dry_run, explain=explain)
-
-    def sync_memory(self, dry_run: bool = False) -> dict[str, Any]:
-        with self._write_lock:
-            return self._get_mem0_syncer().sync_memories(dry_run=dry_run)
-
-    def export_feishu(
-        self,
-        file_path: str | None = None,
-        topic: str | None = None,
-        top_k: int = 5,
-        folder_token: str | None = None,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        if bool(file_path) == bool(topic):
-            raise ValueError("Specify exactly one of file_path or topic")
-        with self._write_lock:
-            exporter = self._get_feishu_exporter()
-            if file_path:
-                return exporter.export_file(file_path, folder_token=folder_token, dry_run=dry_run)
-            assert topic is not None
-            return exporter.export_topic(topic, top_k=top_k, folder_token=folder_token, dry_run=dry_run)
 
     def pending_impacts_count(self) -> int:
         """Non-blocking pending impact count (never acquires _write_lock so /health never stalls)."""
@@ -155,6 +115,8 @@ class DaemonService:
             except Exception:
                 return 0
         try:
+            if hasattr(db, "count_pending_impacts"):
+                return int(db.count_pending_impacts(status="pending"))
             return len(db.list_pending_impacts(status="pending"))
         except Exception:
             return 0
@@ -168,21 +130,20 @@ class DaemonService:
         threshold: float = 0.35,
         explain: bool = False,
     ) -> dict[str, Any]:
-        with self._write_lock:
-            hits = self._get_search_index().search(
-                query,
-                mode=mode,
-                scope=scope,
-                top_k=top_k,
-                threshold=threshold,
-                explain=explain,
-            )
-            return {
-                "query": query,
-                "mode": mode,
-                "scope": scope,
-                "hits": hits,
-            }
+        hits = self._get_search_index().search(
+            query,
+            mode=mode,
+            scope=scope,
+            top_k=top_k,
+            threshold=threshold,
+            explain=explain,
+        )
+        return {
+            "query": query,
+            "mode": mode,
+            "scope": scope,
+            "hits": hits,
+        }
 
     def read(self, path: str, section: str | None = None) -> dict[str, Any]:
         from aiwiki.ingest_tools import read_markdown
@@ -213,14 +174,16 @@ class DaemonService:
         from aiwiki.ingest_tools import write_markdown
 
         with self._write_lock:
-            res = write_markdown(
-                self.vault_root,
-                zone=zone,
-                slug=slug,
-                content=content,
-                frontmatter=frontmatter,
-                patch=patch,
-            )
+            kwargs: dict[str, Any] = {
+                "zone": zone,
+                "slug": slug,
+                "content": content,
+                "frontmatter": frontmatter,
+                "patch": patch,
+            }
+            if "state_db" in inspect.signature(write_markdown).parameters:
+                kwargs["state_db"] = self._get_state_db()
+            res = write_markdown(self.vault_root, **kwargs)
             if sync:
                 try:
                     res["sync"] = self._get_sync_engine().sync(full=False, dry_run=False, explain=False)

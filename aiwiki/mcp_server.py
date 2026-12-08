@@ -1,8 +1,8 @@
 """Thin FastMCP stdio server for AIWiki.
 
-Exposes agent-native wiki tools (search, read, links, write, media_put,
-parse_pdf, lint, sync) and delegates all execution to aiwiki-daemon via
-ensure_daemon() + daemon_request().
+Exposes 10 core agent-native wiki tools (search, read, links, write, media_put,
+parse_pdf, lint, sync, fuse, weave) and delegates all execution to aiwiki-daemon
+via ensure_daemon() + daemon_request().
 """
 
 from __future__ import annotations
@@ -179,42 +179,6 @@ def wiki_fuse(
         vault_root,
         "/fuse",
         {"dry_run": dry_run, "explain": explain},
-    )
-
-
-@server.tool()
-def wiki_sync_memory(
-    dry_run: bool = False,
-    vault_root: str | None = None,
-) -> dict[str, Any]:
-    """Sync mem0 long-term memories into docs/wiki/entities/ with evolution logs."""
-    return _call_daemon(
-        vault_root,
-        "/sync-memory",
-        {"dry_run": dry_run},
-    )
-
-
-@server.tool()
-def wiki_export_feishu(
-    file_path: str | None = None,
-    topic: str | None = None,
-    top_k: int = 5,
-    folder_token: str | None = None,
-    dry_run: bool = False,
-    vault_root: str | None = None,
-) -> dict[str, Any]:
-    """Export a Markdown file or synthesized topic to Feishu Doc with in-place token binding."""
-    return _call_daemon(
-        vault_root,
-        "/export/feishu",
-        {
-            "file_path": file_path,
-            "topic": topic,
-            "top_k": top_k,
-            "folder_token": folder_token,
-            "dry_run": dry_run,
-        },
     )
 
 

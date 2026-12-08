@@ -8,7 +8,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import tempfile
 import threading
 from datetime import date
 from pathlib import Path
@@ -35,6 +38,38 @@ from aiwiki.vault_ops import (
 VALID_ENTITY_TYPES = frozenset(
     {"concept", "method", "model", "project", "person", "decision", "paper"}
 )
+GENERIC_ENTITY_BLACKLIST = frozenset(
+    {
+        "方法",
+        "实验",
+        "结果",
+        "系统",
+        "模型",
+        "概述",
+        "总结",
+        "背景",
+        "参考",
+        "引言",
+        "结论",
+        "附录",
+        "method",
+        "methods",
+        "experiment",
+        "experiments",
+        "result",
+        "results",
+        "system",
+        "model",
+        "overview",
+        "summary",
+        "introduction",
+        "conclusion",
+        "background",
+        "references",
+    }
+)
+_WEAVER_CURSOR_KEY = "weaver_extracted_shas"
+_MAX_EXTRACT_WINDOW_CHARS = 6000
 _IGNORED_SCAN_DIRS = frozenset({".obsidian", "attachments", "stylesheets", "exports"})
 
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -51,6 +86,26 @@ _PROTECTED_INLINE_RE = re.compile(
     r"|https?://\S+"
 )
 _ASCII_WORD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-+/]*$")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via a same-directory hidden temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _norm_key(name: str) -> str:
@@ -171,23 +226,154 @@ def auto_link_markdown(
     return fm_prefix + "".join(out_lines), total_links
 
 
+def _split_oversized_piece(text: str, max_chars: int) -> list[str]:
+    """Split a single section exceeding `max_chars` along paragraph / line boundaries without losing text."""
+    if len(text) <= max_chars:
+        return [text]
+    pieces: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for line in text.splitlines():
+        if len(line) > max_chars:
+            if cur_lines:
+                pieces.append("\n".join(cur_lines))
+                cur_lines = []
+                cur_len = 0
+            for start in range(0, len(line), max_chars):
+                pieces.append(line[start : start + max_chars])
+            continue
+        add_len = len(line) + (1 if cur_lines else 0)
+        if cur_lines and cur_len + add_len > max_chars:
+            pieces.append("\n".join(cur_lines))
+            cur_lines = [line]
+            cur_len = len(line)
+        else:
+            cur_lines.append(line)
+            cur_len += add_len
+    if cur_lines:
+        pieces.append("\n".join(cur_lines))
+    return pieces
+
+
+def _window_h2_sections(body: str, max_chars: int = _MAX_EXTRACT_WINDOW_CHARS) -> list[str]:
+    """Window Markdown `body` across `## ` H2 sections into batches of `<= max_chars` chars."""
+    if len(body) <= max_chars:
+        return [body]
+
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    raw_sections: list[str] = []
+    buf: list[str] = []
+    in_fence = False
+    fence_marker = ""
+
+    for line in lines:
+        stripped = line.lstrip()
+        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+            in_fence = True
+            fence_marker = stripped[:3]
+            buf.append(line)
+            continue
+        if in_fence:
+            buf.append(line)
+            if stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = ""
+            continue
+        if line.startswith("## ") and not line.startswith("### "):
+            sec_text = "\n".join(buf).strip()
+            if sec_text:
+                raw_sections.append(sec_text)
+            buf = [line]
+            continue
+        buf.append(line)
+
+    tail_text = "\n".join(buf).strip()
+    if tail_text:
+        raw_sections.append(tail_text)
+
+    if not raw_sections:
+        return [body[:max_chars]]
+
+    bounded_pieces: list[str] = []
+    for sec in raw_sections:
+        bounded_pieces.extend(_split_oversized_piece(sec, max_chars))
+
+    windows: list[str] = []
+    cur_batch: list[str] = []
+    cur_len = 0
+    for piece in bounded_pieces:
+        sep_len = 2 if cur_batch else 0
+        if cur_batch and cur_len + sep_len + len(piece) > max_chars:
+            windows.append("\n\n".join(cur_batch))
+            cur_batch = [piece]
+            cur_len = len(piece)
+        else:
+            cur_batch.append(piece)
+            cur_len += sep_len + len(piece)
+    if cur_batch:
+        windows.append("\n\n".join(cur_batch))
+    return windows
+
+
+def _is_blacklisted_generic_term(name: str) -> bool:
+    return name.strip().lower() in GENERIC_ENTITY_BLACKLIST
+
+
+def _verify_evidence_quote(quote: str, body: str) -> bool:
+    """Verify via whitespace-normalized substring check that `quote` appears in `body`."""
+    norm_q = re.sub(r"\s+", " ", quote).strip()
+    if not norm_q:
+        return True
+    norm_b = re.sub(r"\s+", " ", body).strip()
+    if norm_q in norm_b or norm_q.lower() in norm_b.lower():
+        return True
+    # Unwrap existing Markdown / Wiki links in body so re-extraction after auto-linking still matches
+    unlinked_b = re.sub(r"(?<!!)\[([^\[\]\n]+)\]\([^)\n]+\)", r"\1", body)
+    unlinked_b = re.sub(r"\[\[(?:[^\[\]\n|]+\|)?([^\[\]\n]+)\]\]", r"\1", unlinked_b)
+    norm_unlinked = re.sub(r"\s+", " ", unlinked_b).strip()
+    if norm_q in norm_unlinked or norm_q.lower() in norm_unlinked.lower():
+        return True
+    # Handle soft line wraps inside CJK sentences while still rejecting hallucinated phrases
+    compact_q = re.sub(r"\s+", "", norm_q).lower()
+    compact_b = re.sub(r"\s+", "", unlinked_b).lower()
+    return len(compact_q) >= 4 and compact_q in compact_b
+
+
 def _default_extract_llm(task: dict[str, Any]) -> dict[str, Any]:
     from aiwiki.llm import chat_json
 
     system = (
-        "你是技术知识库词条编辑。请从给定文档中抽取值得建立独立 wiki 词条的核心术语"
-        "（概念/方法/模型/系统组件/重要决策），返回 JSON："
+        "你是技术知识库词条编辑。请从给定文档中抽取值得建立独立 wiki 词条的核心专有术语"
+        "（具体概念/算法方法/模型架构/系统组件/重要决策），严禁抽取“方法/实验/结果/系统/模型/概述/总结”等泛化章节词，返回 JSON："
         '{"entries": [{"title": "规范词条名", "entity_type": "concept|method|model|project|person|decision|paper", '
         '"aliases": ["常见别名或缩写"], "summary": "一句话精炼定义", '
-        '"key_points": ["核心要点1", "核心要点2"], "related": ["相关词条名"]}]}。'
-        "只抽取文档中有明确事实支撑的核心词条，一般 3-10 个，不要编造。"
+        '"key_points": ["核心要点1", "核心要点2"], "related": ["相关词条名"], '
+        '"evidence_quote": "原文逐字短引文"}]}。'
+        "只抽取文档中有明确事实支撑的核心词条，每个词条必须提供在原文中真实逐字出现的短引文 evidence_quote，一般 3-10 个，不要编造。"
     )
-    user = (
-        f"来源路径：{task.get('source_path')}\n"
-        f"标题：{task.get('title')}\n\n"
-        f"正文节选：\n{str(task.get('content') or '')[:6000]}"
-    )
-    return chat_json(system, user, temperature=0.1)
+    content = str(task.get("content") or "")
+    windows = _window_h2_sections(content, max_chars=_MAX_EXTRACT_WINDOW_CHARS)
+    if len(windows) <= 1:
+        user = (
+            f"来源路径：{task.get('source_path')}\n"
+            f"标题：{task.get('title')}\n\n"
+            f"正文节选：\n{windows[0] if windows else ''}"
+        )
+        return chat_json(system, user, temperature=0.1)
+
+    merged_entries: list[Any] = []
+    for idx, win in enumerate(windows, start=1):
+        user = (
+            f"来源路径：{task.get('source_path')}\n"
+            f"标题：{task.get('title')}（分片 {idx}/{len(windows)}）\n\n"
+            f"正文节选：\n{win}"
+        )
+        raw = chat_json(system, user, temperature=0.1)
+        payload = parse_llm_json(raw, default={"entries": []}, list_key="entries")
+        batch_entries = payload.get("entries")
+        if isinstance(batch_entries, list):
+            merged_entries.extend(batch_entries)
+    return {"entries": merged_entries}
 
 
 class WikiWeaver:
@@ -382,6 +568,45 @@ class WikiWeaver:
         merged = render_frontmatter(fm) + "\n" + normalize_math(body.strip()) + "\n"
         return merged, True
 
+    def _load_extracted_shas(self) -> dict[str, str]:
+        raw = self.state_db.get_cursor(_WEAVER_CURSOR_KEY)
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in parsed.items():
+            nk = normalize_rel_path(str(k or ""))
+            if nk and isinstance(v, str) and v:
+                out[nk] = v
+        return out
+
+    def _prune_extracted_shas(
+        self,
+        shas: dict[str, str],
+        valid_vault_sources: set[str] | None = None,
+    ) -> dict[str, str]:
+        pruned: dict[str, str] = {}
+        for rel, sha in shas.items():
+            if rel.startswith("wiki/entities/") or rel in ("index.md", "source-catalog.md"):
+                continue
+            if valid_vault_sources is not None and rel not in valid_vault_sources:
+                continue
+            if not (self.docs_dir / rel).is_file():
+                continue
+            pruned[rel] = sha
+        return pruned
+
+    def _save_extracted_shas(self, shas: dict[str, str]) -> None:
+        self.state_db.set_cursor(
+            _WEAVER_CURSOR_KEY,
+            json.dumps(shas, ensure_ascii=False, sort_keys=True),
+        )
+
     def extract_and_upsert_entries(
         self,
         source_paths: list[str] | None = None,
@@ -391,46 +616,89 @@ class WikiWeaver:
         """从指定文档（或全库非词条页）抽取细粒度词条并去重落盘到 docs/wiki/entities/。"""
         with self._lock:
             norm_to_path, _ = self._scan_entity_index()
+            explicit_sources = source_paths is not None
             sources = self._list_source_docs(source_paths)
+
+            initial_shas = self._load_extracted_shas()
+            extracted_shas = self._prune_extracted_shas(
+                initial_shas,
+                valid_vault_sources=None if explicit_sources else set(sources),
+            )
+            cursor_dirty = extracted_shas != initial_shas
+
             created: list[str] = []
             updated: list[str] = []
             commits: list[str] = []
             ai_written_hashes: dict[str, str] = {}
             touched_vault_rel: list[str] = []
+            skipped_sources = 0
 
             for src_rel in sources:
                 abs_src = self.docs_dir / src_rel
                 if not abs_src.is_file():
+                    if src_rel in extracted_shas:
+                        del extracted_shas[src_rel]
+                        cursor_dirty = True
                     continue
                 raw_text = abs_src.read_text(encoding="utf-8")
                 parsed_src = parse_document(src_rel, raw_text)
-                raw_out = self.llm_fn(
-                    {
-                        "mode": "extract_entries",
-                        "source_path": src_rel,
-                        "title": parsed_src.title,
-                        "content": parsed_src.body,
-                    }
-                )
-                payload = parse_llm_json(raw_out, default={"entries": []}, list_key="entries")
-                entries = payload.get("entries")
-                if not isinstance(entries, list):
+
+                if not explicit_sources and extracted_shas.get(src_rel) == parsed_src.file_sha256:
+                    skipped_sources += 1
                     continue
 
-                # 先预注册新词条路径，方便同批次相关词条互链
-                pending_entries: list[dict[str, Any]] = []
+                windows = _window_h2_sections(parsed_src.body, max_chars=_MAX_EXTRACT_WINDOW_CHARS)
+                entries: list[Any] = []
+                for win in windows:
+                    raw_out = self.llm_fn(
+                        {
+                            "mode": "extract_entries",
+                            "source_path": src_rel,
+                            "title": parsed_src.title,
+                            "content": win,
+                        }
+                    )
+                    payload = parse_llm_json(raw_out, default={"entries": []}, list_key="entries")
+                    batch_entries = payload.get("entries")
+                    if isinstance(batch_entries, list):
+                        entries.extend(batch_entries)
+
+                if extracted_shas.get(src_rel) != parsed_src.file_sha256:
+                    extracted_shas[src_rel] = parsed_src.file_sha256
+                    cursor_dirty = True
+
+                if not entries:
+                    continue
+
+                # 先过滤泛化词与幻觉引文，再预注册新词条路径并跨 H2 分片合并同目标词条
+                pending_by_target: dict[str, dict[str, Any]] = {}
+                pending_order: list[str] = []
                 for item in entries:
                     if not isinstance(item, dict):
                         continue
                     title = str(item.get("title") or "").strip()
-                    if len(title) < 2:
+                    if len(title) < 2 or _is_blacklisted_generic_term(title):
                         continue
+
+                    raw_quote = item.get("evidence_quote")
+                    if isinstance(raw_quote, str) and raw_quote.strip():
+                        if not _verify_evidence_quote(raw_quote, parsed_src.body):
+                            continue
+
                     etype = str(item.get("entity_type") or "concept").strip().lower()
                     if etype not in VALID_ENTITY_TYPES:
                         etype = "concept"
-                    aliases = [str(a).strip() for a in (item.get("aliases") or []) if str(a).strip()]
+                    aliases = [
+                        str(a).strip()
+                        for a in (item.get("aliases") or [])
+                        if str(a).strip() and not _is_blacklisted_generic_term(str(a))
+                    ]
                     key_points = [str(p).strip() for p in (item.get("key_points") or []) if str(p).strip()]
-                    related = [str(r).strip() for r in (item.get("related") or []) if str(r).strip()]
+                    related = [
+                        str(r).strip()
+                        for r in (item.get("related") or [])
+                        if str(r).strip() and not _is_blacklisted_generic_term(str(r))
+                    ]
                     summary = str(item.get("summary") or "").strip()
 
                     # 查找是否已存在（匹配 title 或任意 alias）
@@ -452,8 +720,29 @@ class WikiWeaver:
                             norm_to_path.setdefault(_norm_key(al), target_rel)
                         is_new = True
 
-                    pending_entries.append(
-                        {
+                    if target_rel in pending_by_target:
+                        prev = pending_by_target[target_rel]
+                        seen_al = {_norm_key(prev["title"])} | {_norm_key(a) for a in prev["aliases"]}
+                        for cand_al in [title, *aliases]:
+                            nk_al = _norm_key(cand_al)
+                            if cand_al and nk_al and nk_al not in seen_al:
+                                prev["aliases"].append(cand_al)
+                                seen_al.add(nk_al)
+                                norm_to_path.setdefault(nk_al, target_rel)
+                        for pt in key_points:
+                            if pt not in prev["key_points"]:
+                                prev["key_points"].append(pt)
+                        seen_rel = {_norm_key(r) for r in prev["related"]}
+                        for rel_item in related:
+                            nk_r = _norm_key(rel_item)
+                            if nk_r and nk_r not in seen_rel:
+                                prev["related"].append(rel_item)
+                                seen_rel.add(nk_r)
+                        if not prev["summary"] and summary:
+                            prev["summary"] = summary
+                    else:
+                        pending_order.append(target_rel)
+                        pending_by_target[target_rel] = {
                             "title": title,
                             "entity_type": etype,
                             "aliases": aliases,
@@ -463,10 +752,9 @@ class WikiWeaver:
                             "target_rel": target_rel,
                             "is_new": is_new,
                         }
-                    )
 
-                for entry in pending_entries:
-                    target_rel = entry["target_rel"]
+                for target_rel in pending_order:
+                    entry = pending_by_target[target_rel]
                     abs_target = self.docs_dir / target_rel
                     if entry["is_new"] and not abs_target.exists():
                         if dry_run:
@@ -484,8 +772,7 @@ class WikiWeaver:
                             source_title=parsed_src.title,
                             norm_to_path=norm_to_path,
                         )
-                        abs_target.parent.mkdir(parents=True, exist_ok=True)
-                        abs_target.write_text(new_content, encoding="utf-8")
+                        _atomic_write_text(abs_target, new_content)
                         created.append(target_rel)
                         ai_written_hashes[target_rel] = sha256_text(new_content)
                         touched_vault_rel.append(f"docs/{target_rel}")
@@ -507,25 +794,29 @@ class WikiWeaver:
                         self._guard.snapshot_if_human_edited(
                             target_rel, cur_text, commits=commits, reason_prefix="entity weave"
                         )
-                        abs_target.write_text(merged, encoding="utf-8")
+                        _atomic_write_text(abs_target, merged)
                         updated.append(target_rel)
                         ai_written_hashes[target_rel] = sha256_text(merged)
                         touched_vault_rel.append(f"docs/{target_rel}")
 
-            if not dry_run and touched_vault_rel:
-                sha = git_commit_scoped(
-                    self.vault_root,
-                    touched_vault_rel,
-                    f"chore(wiki): weave {len(created)} created, {len(updated)} updated entities",
-                )
-                if sha:
-                    commits.append(sha)
-                for rel_p, h in ai_written_hashes.items():
-                    self._guard.record_ai_write(rel_p, h, is_sha=True)
+            if not dry_run:
+                if touched_vault_rel:
+                    sha = git_commit_scoped(
+                        self.vault_root,
+                        touched_vault_rel,
+                        f"chore(wiki): weave {len(created)} created, {len(updated)} updated entities",
+                    )
+                    if sha:
+                        commits.append(sha)
+                    for rel_p, h in ai_written_hashes.items():
+                        self._guard.record_ai_write(rel_p, h, is_sha=True)
+                if cursor_dirty:
+                    self._save_extracted_shas(extracted_shas)
 
             return {
                 "dry_run": dry_run,
                 "scanned_sources": len(sources),
+                "skipped_sources": skipped_sources,
                 "created_entities": sorted(set(created)),
                 "updated_entities": sorted(set(updated)),
                 "commits": commits,
@@ -555,6 +846,8 @@ class WikiWeaver:
             commits: list[str] = []
             touched_vault_rel: list[str] = []
             ai_written_hashes: dict[str, str] = {}
+            extracted_shas = self._load_extracted_shas() if not dry_run else {}
+            cursor_dirty = False
 
             for rel in targets:
                 abs_path = self.docs_dir / rel
@@ -568,12 +861,17 @@ class WikiWeaver:
                 autolinked.append(rel)
                 if dry_run:
                     continue
+                cur_sha = sha256_text(cur_text)
                 self._guard.snapshot_if_human_edited(
                     rel, cur_text, commits=commits, reason_prefix="auto-link"
                 )
-                abs_path.write_text(new_text, encoding="utf-8")
+                _atomic_write_text(abs_path, new_text)
+                new_sha = sha256_text(new_text)
                 touched_vault_rel.append(f"docs/{rel}")
-                ai_written_hashes[rel] = sha256_text(new_text)
+                ai_written_hashes[rel] = new_sha
+                if extracted_shas.get(rel) == cur_sha:
+                    extracted_shas[rel] = new_sha
+                    cursor_dirty = True
 
             if not dry_run and touched_vault_rel:
                 sha = git_commit_scoped(
@@ -585,6 +883,8 @@ class WikiWeaver:
                     commits.append(sha)
                 for rel_p, h in ai_written_hashes.items():
                     self._guard.record_ai_write(rel_p, h, is_sha=True)
+                if cursor_dirty:
+                    self._save_extracted_shas(extracted_shas)
 
             return {
                 "dry_run": dry_run,
@@ -647,6 +947,7 @@ class WikiWeaver:
             return {
                 "dry_run": dry_run,
                 "scanned_sources": extract_res["scanned_sources"],
+                "skipped_sources": extract_res.get("skipped_sources", 0),
                 "created_entities": extract_res["created_entities"],
                 "updated_entities": extract_res["updated_entities"],
                 "entity_terms": link_res["entity_terms"],

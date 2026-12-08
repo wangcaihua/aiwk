@@ -35,18 +35,19 @@ export AIWIKI_VAULT=~/my_vault
 # 1. 初始化 Vault（目录、Obsidian 四色图谱、多图等高 CSS、Git）并自动拉起后台守护进程
 aiwiki init
 
-# 2. 统一导入（-t 支持 pdf / md / web / feishu / mem0；加 --show-ref 可输出便携规范给任意 Agent）
+# 2. 统一导入（pdf/md 内置确定性管线；web/feishu/mem0 与 --show-ref 输出便携规范给任意 Agent）
 aiwiki import -t pdf https://arxiv.org/pdf/2205.14135.pdf --bucket flash-attn --json
 aiwiki import -t md ./note.md --zone notes --json
 aiwiki import -t feishu --show-ref      # 任意 Agent 读取便携规范即可按标准写入
+aiwiki import -t mem0 --show-ref        # mem0 同样作为纯便携 Skill/Reference 入口
 
-# 3. 搜索与读取（支持 CLI --json 与 MCP）
+# 3. 搜索与读取（支持 CLI --json 与 MCP，只读检索不阻塞于后台写任务）
 aiwiki search "FlashAttention 如何减少 HBM 访存" -m hybrid --scope all --json
 aiwiki read wiki/topics/attention.md --section "分块 softmax" --json
 aiwiki links wiki/topics/attention.md --hops 1 --json
 
-# 4. 导出（支持按单页或主题导出飞书文档；export ref 可查看便携导出规范）
-aiwiki export feishu --file docs/wiki/topics/attention.md --dry-run --json
+# 4. 导出（飞书导出作为便携规范入口供任意 Agent 执行；另支持 export video 分镜校验与渲染）
+aiwiki export feishu --show-ref
 aiwiki export ref feishu
 
 # 5. Obsidian 本地阅读（四色 Graph View）或 MkDocs 静态站预览
@@ -63,8 +64,8 @@ aiwiki serve
 | 入口 | 常用写法 | 说明 |
 |---|---|---|
 | **初始化** | `aiwiki init [-o <vault>] [--no-daemon]` | 初始化统一 Vault 并**默认自动启动后台 `aiwiki-daemon`** |
-| **导入** | `aiwiki import -t <pdf\|md\|web\|feishu\|mem0> [source] [--zone] [--slug] [--bucket] [--show-ref] [--json]` | 统一导入入口（Agent 无关）：`pdf`/`md`/`mem0` 内置确定性管线，`--show-ref` 输出便携 Skill/Reference 规范供任意 Agent 配合执行 |
-| **导出** | `aiwiki export feishu (--file <md> \| --topic <topic>) [--folder-token] [--dry-run] [--json]`<br>`aiwiki export ref <feishu\|video>` | 导出到外部平台（单页直转还原 `<grid>` + 绑定 `feishu_doc_token` 原地更新；`export ref` 输出便携导出规范） |
+| **导入** | `aiwiki import -t <pdf\|md\|web\|feishu\|mem0> [source] [--zone] [--slug] [--bucket] [--show-ref] [--json]` | 统一导入入口（Agent 无关）：`pdf`/`md` 内置确定性管线；`web`/`feishu`/`mem0` 及 `--show-ref` 输出便携 Skill/Reference 规范供任意 Agent 配合 `aiwiki write` 执行 |
+| **导出** | `aiwiki export feishu [--show-ref] [--json]`<br>`aiwiki export ref <feishu\|video>`<br>`aiwiki export video <lint\|compile\|preview\|render>` | 导出到外部平台：`export feishu` 与 `export ref` 返回/打印便携导出规范（与 Daemon 彻底解耦）；`export video` 提供确定性分镜校验与编译渲染 |
 | **搜索与读取** | `aiwiki search <query> [-m hybrid\|semantic\|keyword] [--scope wiki\|notes\|sources\|all] [-k 5] [--json]`<br>`aiwiki read <path> [--section <h2-title>] [--json]`<br>`aiwiki links <path> [--hops 1] [--direction both\|out\|in] [--json]` | 混合 RAG 检索（`all` 模式 `wiki/` 默认 `1.15x` 加权）、按章节精读与 1-hop 邻域展开 |
 
 ### 3.2 运维与内部数据构建接口
@@ -89,8 +90,8 @@ aiwiki serve
 AIWIKI_VAULT=~/my_vault aiwiki-mcp
 ```
 
-暴露 12 个薄封装工具（全部经 `ensure_daemon()` 转发至本地 `aiwiki-daemon`）：
-`wiki_search`、`wiki_read`、`wiki_links`、`wiki_write`、`wiki_media_put`、`wiki_parse_pdf`、`wiki_sync`、`wiki_fuse`、`wiki_weave`、`wiki_lint`、`wiki_sync_memory`、`wiki_export_feishu`。
+暴露 10 个纯核心薄封装工具（全部经 `ensure_daemon()` 转发至本地 `aiwiki-daemon`，外部源导入导出彻底解耦至便携 Skill/Reference）：
+`wiki_search`、`wiki_read`、`wiki_links`、`wiki_write`、`wiki_media_put`、`wiki_parse_pdf`、`wiki_sync`、`wiki_fuse`、`wiki_weave`、`wiki_lint`。
 
 ---
 

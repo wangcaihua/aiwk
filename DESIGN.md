@@ -69,7 +69,7 @@ flowchart TB
 <repo-root>/
 ├── DESIGN.md                    # 架构设计单一事实源
 ├── AIWIKI_GUIDE.md              # 使用与运维手册
-├── envcfg.py                    # .env 模型端点与维度加载
+├── envcfg.py                    # 兼容重导出垫片（核心配置位于 aiwiki/config.py）
 ├── pytest.ini / .coveragerc     # 测试与覆盖率配置
 ├── specs/
 │   └── markdown-spec.md         # 统一 Markdown 格式契约
@@ -78,19 +78,20 @@ flowchart TB
 │   ├── import-pdf.md
 │   ├── import-web.md
 │   ├── import-mem0.md
-│   └── export-feishu.md
+│   ├── export-feishu.md
+│   └── export-video.md
 ├── aiwiki/
 │   ├── __init__.py / __main__.py
-│   ├── config / llm.py / embeddings.py   # 基础模型与嵌入原语（支持离线 hash/echo 模式）
+│   ├── config.py / llm.py / embeddings.py # 基础模型与嵌入原语（支持离线 hash/echo 模式）
 │   ├── parser.py / markdown.py / mkdocs_math.py / image_layout.css  # Markdown 解析与双端渲染
 │   ├── state_db.py / vault_ops.py        # SQLite 状态库、Git 隔离提交、手改守卫、配置工具
 │   ├── diff_engine.py / sync_engine.py   # Core #1: 四级变更分类与快轨 CRUD 同步
 │   ├── slow_track.py / weaver.py         # Core #2: 专题页融合 + 工业级词条构建与自动织网
 │   ├── search_index.py                   # Core #3: 本地 Qdrant Dense + BM25 混合检索引擎
-│   ├── ingest_tools.py / feishu_export.py / mem0_source.py  # 确定性导入/导出/Lint 原语
+│   ├── ingest_tools.py / video_export.py # 确定性读写/媒体/PDF解析/Lint 与视频分镜编译原语
 │   ├── builder.py                        # Vault 脚手架与 MkDocs 装配
 │   ├── daemon/                           # 幂等后台守护进程（client/server/service/watcher）
-│   ├── cli.py / mcp_server.py            # CLI 与薄封装 MCP 入口
+│   ├── cli.py / mcp_server.py            # CLI 与 10 工具薄封装 MCP 入口
 └── tests/                                # 单元测试 + tests/e2e/ 端到端套件
 ```
 
@@ -297,8 +298,8 @@ flowchart LR
 
 为保证数据持续自动维护并彻底避免本地 Qdrant 单进程排他文件锁冲突，所有读写检索与后台调度统一收口至单一常驻进程 `aiwiki-daemon`：
 - **全命令前置检查（`ensure_daemon`）**：探测 `.aiwiki/daemon.sock` 的 `GET /health`（200ms 超时）；未运行或残留僵尸 socket 时，通过 `.aiwiki/daemon.lock`（`fcntl.flock` 排他锁）+ 双检 `/health` + `setsid` 脱离终端拉起，并发多调用严格幂等仅起 1 个实例；
-- **非阻塞健康检查**：`/health` 与只读探活不争抢 `_write_lock`，避免长耗时同步阻塞并发探活；
-- **后台调度**：Watchdog 实时监听 `docs/`（无依赖时自动降级轮询）→ 快轨防抖（20s）→ 慢轨批处理（15min）→ 周期性外部源拉取（如可选记忆库同步）。
+- **非阻塞读取与健康检查**：`/health`、`search`、`read`、`links` 等只读请求不争抢 `_write_lock`，避免长耗时 `fuse`/`weave`/`parse-pdf` 阻塞并发检索与探活；
+- **后台调度**：Watchdog 实时监听 `docs/`（无依赖时自动降级轮询）→ 快轨防抖（20s）→ 慢轨批处理（15min）；所有第三方源（飞书、网页、mem0 等）与 Daemon/MCP 彻底解耦，按便携 Skill/Reference 规范按需编排。
 
 ---
 
@@ -308,9 +309,9 @@ flowchart LR
 
 ### 8.1 四大主入口（Agent 无关）
 - **初始化**：`aiwiki init [-o <vault>] [--no-daemon]`（初始化目录、Obsidian 四色图谱/CSS、Git 并默认自动拉起后台 `aiwiki-daemon`）
-- **统一导入**：`aiwiki import -t <pdf|md|web|feishu|mem0> [source] [--zone] [--slug] [--bucket] [--show-ref] [--json]`（内置确定性管线 + `--show-ref` 输出便携 Skill/Reference 规范给任意 Agent）
-- **统一导出**：`aiwiki export feishu (--file <md> | --topic <topic>) [--folder-token <tok>] [--dry-run] [--json]`、`aiwiki export ref <feishu|video>`
-- **搜索与读取**：`aiwiki search`、`aiwiki read`、`aiwiki links`（及对应 `aiwiki-mcp` 工具 `wiki_search` / `wiki_read` / `wiki_links` 等）
+- **统一导入**：`aiwiki import -t <pdf|md|web|feishu|mem0> [source] [--zone] [--slug] [--bucket] [--show-ref] [--json]`（`pdf`/`md` 内置确定性管线；`web`/`feishu`/`mem0` 及 `--show-ref` 输出便携 Skill/Reference 规范给任意 Agent 配合 `aiwiki write` 入库）
+- **统一导出**：`aiwiki export feishu [--show-ref] [--json]`、`aiwiki export ref <feishu|video>`、`aiwiki export video <lint|compile|preview|render>`（飞书导出已与 Daemon 解耦，作为便携 Skill/Reference 入口由任意 Agent 执行）
+- **搜索与读取**：`aiwiki search`、`aiwiki read`、`aiwiki links`（及对应 `aiwiki-mcp` 10 个纯核心工具 `wiki_search` / `wiki_read` / `wiki_links` / `wiki_write` / `wiki_media_put` / `wiki_parse_pdf` / `wiki_lint` / `wiki_sync` / `wiki_fuse` / `wiki_weave`）
 
 ### 8.2 运维与底层原子原语
 - 守护进程运维：`aiwiki daemon <status|start|stop|restart|logs>`
@@ -322,6 +323,6 @@ flowchart LR
 ## 9. 演进里程碑
 
 - **Phase 1 – 3（已完成）**：统一 Vault 脚手架、幂等 Daemon、SQLite 状态库、四级变更漏斗、CRUD 同步与断链自愈、Watchdog + 慢轨融合与手改保护、可选记忆源导入、飞书 `<grid>` 绑定导出、Agent CLI/MCP、全仓 Review 微重构（97% 覆盖率）与 10 场景 E2E 套件。
-- **Phase 4（下一步）**：
-  1. 清理不在第 3 节目标结构中的遗留旧代码（如早期一次性生成流水线 `outline/review/generator/sources`），进一步压缩维护面；
+- **Phase 4（进行中 / 已清理遗留耦合）**：
+  1. 已移除早期一次性生成流水线（`outline/review/generator/sources`）及与 Daemon/MCP 强耦合的 `mem0_source`、`feishu_export` 与 24h 定时器，配置收口至 `aiwiki/config.py`，并解除 `DaemonService.search()` 对 `_write_lock` 的锁竞争；
   2. 将 [weaver.py](file:///Users/bytedance/code/mem0/aiwiki/weaver.py) 升级为第 6.2 节完整的**工业级五阶段词条与织网流水线**（`evidence_quote` 校验、`entity_candidates` 观察池与收录门控、Blocking+Rerank 双阶段混合实体消歧、Aho-Corasick 线性扫描 + 多义词上下文消歧 + Link Budget、`--merge` 合并命令）。

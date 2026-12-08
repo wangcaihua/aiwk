@@ -144,16 +144,18 @@ def _probe_raw_health(vault_root: Path, timeout: float = 0.2) -> dict[str, Any] 
     return data
 
 
-def _probe_health(vault_root: Path, timeout: float = 0.2) -> dict[str, Any] | None:
+def _is_matching_health(data: dict[str, Any], vault_resolved: Path) -> bool:
+    resp_vault = data.get("vault_root")
+    if not resp_vault or Path(resp_vault).resolve() != vault_resolved:
+        return False
+    return data.get("version") == DAEMON_VERSION
+
+
+def _probe_health(vault_root: Path, timeout: float = 0.5) -> dict[str, Any] | None:
     """Fast-path probe of GET /health verifying vault_root and daemon version match."""
     vault_resolved = Path(vault_root).resolve()
     data = _probe_raw_health(vault_resolved, timeout=timeout)
-    if data is None:
-        return None
-    resp_vault = data.get("vault_root")
-    if not resp_vault or Path(resp_vault).resolve() != vault_resolved:
-        return None
-    if data.get("version") != DAEMON_VERSION:
+    if data is None or not _is_matching_health(data, vault_resolved):
         return None
     return data
 
@@ -167,18 +169,26 @@ def _tail_log_snippet(log_file: Path, lines: int = 20) -> str:
     return ""
 
 
-def _stop_mismatched_daemon(vault_resolved: Path) -> None:
-    """If an older/mismatched daemon is still responding on this vault's socket, shut it down."""
-    raw = _probe_raw_health(vault_resolved, timeout=0.2)
+def _stop_mismatched_daemon(vault_resolved: Path) -> dict[str, Any] | None:
+    """If an older/mismatched daemon is responding on this vault's socket, shut it down.
+
+    If the responding daemon actually matches this vault and version (e.g. an earlier
+    short probe timed out during initial module imports), leave it running and return
+    its health payload.
+    """
+    raw = _probe_raw_health(vault_resolved, timeout=0.5)
     if raw is None:
-        return
+        return None
+    if _is_matching_health(raw, vault_resolved):
+        return raw
     with contextlib.suppress(Exception):
         _raw_unix_request(vault_resolved, "POST", "/shutdown", payload={}, timeout=1.0)
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
         if _probe_raw_health(vault_resolved, timeout=0.1) is None:
-            return
+            return None
         time.sleep(0.05)
+    return None
 
 
 def ensure_daemon(vault_root: Path, timeout: float = 5.0) -> dict[str, Any]:
@@ -191,7 +201,7 @@ def ensure_daemon(vault_root: Path, timeout: float = 5.0) -> dict[str, Any]:
     """
     vault_resolved = Path(vault_root).resolve()
 
-    health = _probe_health(vault_resolved, timeout=0.2)
+    health = _probe_health(vault_resolved, timeout=0.5)
     if health is not None:
         return health
 
@@ -202,11 +212,13 @@ def ensure_daemon(vault_root: Path, timeout: float = 5.0) -> dict[str, Any]:
     with open(lf_path, "a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            health = _probe_health(vault_resolved, timeout=0.2)
+            health = _probe_health(vault_resolved, timeout=1.5)
             if health is not None:
                 return health
 
-            _stop_mismatched_daemon(vault_resolved)
+            matched = _stop_mismatched_daemon(vault_resolved)
+            if matched is not None:
+                return matched
             cleanup_socket(vault_resolved)
             cleanup_pid(vault_resolved)
 
@@ -304,7 +316,6 @@ def daemon_status(vault_root: Path) -> dict[str, Any]:
             "pending_impacts": health.get("pending_impacts", 0),
             "last_fast_sync_at": health.get("last_fast_sync_at"),
             "last_slow_fuse_at": health.get("last_slow_fuse_at"),
-            "last_mem0_sync_at": health.get("last_mem0_sync_at"),
             "socket": str(sock),
             "log": str(log),
         }
