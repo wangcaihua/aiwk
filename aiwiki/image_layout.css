@@ -1,0 +1,102 @@
+/* ==========================================================================
+ * aiwiki 通用多图并排布局样式（MkDocs Material + Obsidian 共享）
+ * 默认模式：模式 1 —— 等高放缩（按列数自适应最大高度，保持原比例不裁切）
+ * 仅作用于包含 <img> 的 Markdown 表格，不影响普通数据表格。
+ * ========================================================================== */
+
+/* 1. 表格容器：移除默认边框/底纹，占满阅读区宽度 */
+.md-typeset__table:has(img) {
+  display: block;
+  width: 100%;
+  padding: 0;
+}
+
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) {
+  --img-row-max-height: 300px; /* 默认（1~2 列）最大行高 */
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  margin: 0.75em 0;
+}
+
+/* 2. 按单行列数自适应最大高度，兼顾 3 张、4 张、5+ 张并排 */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(3)):has(img) {
+  --img-row-max-height: 220px; /* 3 列并排 */
+}
+
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(4)):has(img) {
+  --img-row-max-height: 175px; /* 4 列并排 */
+}
+
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(5)):has(img) {
+  --img-row-max-height: 150px; /* 5 列及以上：允许横向滚动，避免图片被压得过小 */
+  display: block;
+  overflow-x: auto;
+}
+
+/* 3. 单元格与行样式：去边框、去斑马纹/悬停高亮、居中对齐 */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) :is(tr, tr:hover, tr:nth-child(even)) {
+  background: transparent;
+}
+
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) :is(th, td) {
+  border: none;
+  background: transparent;
+  text-align: center;
+  vertical-align: middle;
+  padding: 6px 8px;
+  min-width: 0;
+}
+
+/* 5 列及以上时给单元格保留最小可读宽度 */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(5)):has(img) :is(th, td) {
+  min-width: 140px;
+}
+
+/* 图片放在表头行时取消粗体 */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) th:has(img) {
+  font-weight: normal;
+}
+
+/* 空表头（| | |）在阅读态自动折叠，保留 Live Preview 可编辑性 */
+:is(.md-typeset table:not([class]), .markdown-rendered table):has(img) thead:not(:has(th:not(:empty))) {
+  display: none;
+}
+
+/* 4. 图片本体：等高放缩 + 保持原始宽高比 + 窄屏不溢出 */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) img {
+  max-height: var(--img-row-max-height);
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  object-fit: contain;
+  display: inline-block;
+  vertical-align: middle;
+  border-radius: 4px;
+}
+
+/* 5. 图注行（图片表格中的纯文字单元格） */
+:is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(img) td:not(:has(img)) {
+  font-size: 0.85em;
+  line-height: 1.45;
+  opacity: 0.8;
+  padding-top: 2px;
+  padding-bottom: 10px;
+  vertical-align: top;
+}
+
+/* 6. 窄屏响应式兜底（移动端 / 窄分屏） */
+@media (max-width: 640px) {
+  :is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(3)):has(img) {
+    --img-row-max-height: 160px;
+    display: block;
+    overflow-x: auto;
+  }
+
+  :is(.md-typeset table:not([class]), .markdown-rendered table, .cm-table-widget table):has(tr > :nth-child(3)):has(img) :is(th, td) {
+    min-width: 150px;
+  }
+}
