@@ -57,7 +57,7 @@ What this script does deterministically before you spend any LLM tokens:
 
 **核心原则：绝非直译或原文搬运。** 必须先深度理解、消化、重构论文逻辑，以**清晰流畅的中文**重写；彻底去除参考文献与附录内容（正文中也不要堆砌 `[12, 13]` 式的纯引用编号，改为直接点出具体方法名）。
 
-正文必须严格使用**单一 `# H1` 标题**（与 Frontmatter `title` 一致）及以下**四大核心 `## H2` 章节**：
+正文必须严格使用**单一 `# H1` 标题**（与 Frontmatter `title` 完全一致，直接使用 PDF 文档原标题）及以下**四大核心 `## H2` 章节**：
 
 #### 1. `## 摘要`
 用精炼、信息密度高的中文讲清三件事：
@@ -93,10 +93,10 @@ What this script does deterministically before you spend any LLM tokens:
 1. **Frontmatter（必填字段与固定值）**：
    ```yaml
    ---
-   title: <论文中文/双语规范标题>
+   title: <PDF 文档原标题，优先采用 manifest.json 中的 title 或论文首页真实标题>
    zone: sources
    kind: paper
-   aliases: [<简称>, <英文原名或缩写>]
+   aliases: [<简称或缩写>, <可选中文译名>]
    tags: [<lowercase-kebab-case-tags>]
    source_url: <原始 arXiv 或网页链接，本地文件无 URL 时可省略>
    pdf_path: ../attachments/paper-<slug>/<archived-filename>.pdf
