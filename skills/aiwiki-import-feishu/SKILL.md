@@ -1,13 +1,12 @@
 ---
 name: aiwiki-import-feishu
 description: >
-  Import a Feishu / Lark document (Docx or Wiki page URL/token) into an AIWiki Obsidian
-  Vault under docs/sources/ as compliant Markdown. Fetches document content and metadata
-  via any Feishu reader/CLI/skill, localizes embedded images and whiteboards via
-  aiwiki media put, normalizes multi-column figures and LaTeX math per markdown-spec.md,
-  writes via aiwiki write --zone sources, and validates 0 errors with aiwiki lint. Use
-  whenever the user asks to import, archive, or ingest a Feishu / Lark document or Wiki
-  page into AIWiki.
+  Import Feishu / Lark documents, Drive folders, or Wiki node trees (Docx / Wiki URLs or tokens)
+  into an AIWiki Obsidian Vault under docs/sources/ as compliant Markdown. Supports single-doc
+  fast-path conversion via scripts/import_feishu.py and parallel directory/tree import (using
+  Swarm in Antigravity or parallel Subagents in other runtimes, 1 worker per document).
+  Use whenever the user asks to import, archive, or batch-ingest Feishu / Lark docs, folders,
+  or Wiki trees into AIWiki.
 ---
 
 # AIWiki Import Feishu / Lark Document (`aiwiki-import-feishu`)
@@ -45,6 +44,39 @@ Then optionally search existing `wiki/` pages to add relevant cross-links, write
 ```bash
 aiwiki search "<title-or-key-concepts>" --scope wiki --json
 aiwiki write --zone sources --slug <slug-from-json> --file <prepared_md_path> --json
+aiwiki lint --json
+```
+
+---
+
+## Batch / Directory & Wiki-Tree Import (Parallel Multi-Agent Strategy)
+
+When the user provides a **Feishu Drive folder** (`drive/folder/...`) or a **Wiki parent node / space** (`wiki/...` with child pages), **MUST NOT** process dozens of documents serially in a single context. Fan out **1 worker per document** in parallel:
+
+### 1. Discover & Assign Unique Slugs (Main Agent / Coordinator)
+Enumerate all target documents in the folder or Wiki subtree first:
+- **Drive folder**: list child `docx` / `wiki` files via `lark-drive` (`lark-cli drive ...`) or Feishu Drive API.
+- **Wiki subtree**: traverse child nodes via `lark-wiki` (`lark-cli wiki ...`) or Feishu Wiki API.
+- Assign each document a **unique semantic slug** (`feishu-<semantic-slug>`) upfront so parallel workers never collide on output filenames.
+
+### 2. Parallel Execution (1 Worker / Subagent per Document)
+Choose the parallelization primitive supported by your Agent runtime:
+- **Antigravity (with `/swarm`)**:
+  - Spawn a Swarm with **1 worker per document** (or a sharded worker pool via `tasks` if > 8 docs), each owning its assigned `(doc_url_or_token, slug)`.
+  - Each worker runs:
+    ```bash
+    python scripts/import_feishu.py <doc_url_or_token> --vault <vault_root> --slug <assigned_slug> --json
+    aiwiki write --zone sources --slug <assigned_slug> --file <prepared_md_path> --no-sync --json
+    ```
+  - **Important**: Pass `--no-sync` on parallel worker writes so workers never contend on `aiwiki-daemon`'s embedding lock; all files land atomically in `docs/sources/`.
+- **Other Agent Runtimes without Swarm (Claude Code, Codex, Cursor, OpenCode, etc.)**:
+  - Launch parallel **Subagents** (`Agent` / `invoke_subagent` / parallel tool calls), **1 subagent per document**, executing the exact same `import_feishu.py` + `aiwiki write --no-sync` commands with its assigned unique `--slug`.
+- **Single-Agent Fallback**: If neither Swarm nor Subagents are available, loop sequentially with `--no-sync`.
+
+### 3. Single Batch Sync & Lint (Coordinator)
+After all workers/subagents complete, run **one** batch incremental sync (leveraging concurrent embeddings) and **one** validation pass:
+```bash
+aiwiki sync --json
 aiwiki lint --json
 ```
 
