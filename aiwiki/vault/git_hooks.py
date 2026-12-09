@@ -566,3 +566,44 @@ def diagnose_vault_hooks(vault_root: Path | str) -> dict[str, Any]:
         "log_tail": log_tail,
         "checks": checks,
     }
+
+
+def render_hooks_status(output: Path | str, res: dict[str, Any], *, console: Any | None = None) -> None:
+    """Render Git hooks status output to a Rich console."""
+    if console is None:
+        from rich.console import Console
+
+        console = Console()
+    if not res.get("is_git_repo"):
+        console.print(f"[yellow]{output} 不在 Git 仓库内。[/yellow]")
+        return
+    if res.get("custom_hooks_path"):
+        console.print(f"[dim]hooks_dir (core.hooksPath): {res['hooks_dir']}[/dim]")
+    for name, ok in (res.get("hooks") or {}).items():
+        badge = "[green]已安装[/green]" if ok else "[yellow]未安装[/yellow]"
+        console.print(f"  {name}: {badge}")
+
+
+def render_hooks_doctor(res: dict[str, Any], *, console: Any | None = None) -> None:
+    """Render Git hooks diagnostic table to a Rich console."""
+    if console is None:
+        from rich.console import Console
+
+        console = Console()
+    from rich.table import Table
+
+    status_badge = "[green]健康[/green]" if res["ok"] else "[yellow]存在异常[/yellow]"
+    console.print(f"AIWiki Hooks Doctor ({res['vault_root']}): {status_badge}")
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("状态", width=6)
+    table.add_column("检查项", style="cyan")
+    table.add_column("详情")
+    for chk in res["checks"]:
+        badge = "[green]OK[/green]" if chk["ok"] else "[red]FAIL[/red]"
+        table.add_row(badge, str(chk["name"]), str(chk["detail"]))
+    console.print(table)
+    log_tail = res.get("log_tail") or []
+    if log_tail:
+        console.print(f"[dim]最近日志 ({res['log_path']}):[/dim]")
+        for line in log_tail:
+            console.print(f"  [dim]{line}[/dim]")

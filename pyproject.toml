@@ -22,7 +22,7 @@ pdf = ["pymupdf", "pymupdf4llm"]
 dev = ["pytest", "pytest-cov"]
 
 [project.scripts]
-aiwiki = "aiwiki.cli:app"
+aiwiki = "aiwiki.entry:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aiwiki"]

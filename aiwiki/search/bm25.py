@@ -7,16 +7,25 @@ from pathlib import Path
 import re
 from typing import Any
 
-import jieba
-
 from aiwiki.settings import SearchSettings
 from aiwiki.storage import DocRecord
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
+_ASCII_SIMPLE_RE = re.compile(r"[a-z0-9]+")
 _CJK_OR_WORD_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# Silence noisy jieba startup logs
-jieba.setLogLevel(20)
+_JIEBA: Any = None
+
+
+def _get_jieba() -> Any:
+    global _JIEBA
+    if _JIEBA is None:
+        import jieba
+
+        jieba.setLogLevel(20)
+        _JIEBA = jieba
+    return _JIEBA
 
 
 def _load_stopwords() -> frozenset[str]:
@@ -47,12 +56,18 @@ def tokenize_for_bm25(text: str) -> list[str]:
         tok = m.group(0).strip("._-")
         if len(tok) >= 2 and tok not in _STOPWORDS:
             tokens.append(tok)
-    for seg in jieba.cut_for_search(lowered):
-        s = seg.strip()
-        if not s or s in _STOPWORDS:
-            continue
-        if _CJK_OR_WORD_RE.fullmatch(s):
-            tokens.append(s)
+    if _CJK_RE.search(lowered):
+        for seg in _get_jieba().cut_for_search(lowered):
+            s = seg.strip()
+            if not s or s in _STOPWORDS:
+                continue
+            if _CJK_OR_WORD_RE.fullmatch(s):
+                tokens.append(s)
+    else:
+        for m in _ASCII_SIMPLE_RE.finditer(lowered):
+            s = m.group(0)
+            if s not in _STOPWORDS:
+                tokens.append(s)
     return tokens
 
 

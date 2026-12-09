@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -239,12 +240,14 @@ def test_summarizers_cleaning_fallback_and_batches(
     cfg = Settings(
         indexing=IndexingSettings(section_batch_max_items=2, section_batch_max_chars=220)
     )
+    call_lock = threading.Lock()
     batch_calls = 0
 
     def fake_chat_json(system: str, user: str, temperature: float = 0.2, *, max_tokens: int | None = None, settings=None):
         nonlocal batch_calls
-        batch_calls += 1
-        if batch_calls == 2:
+        with call_lock:
+            batch_calls += 1
+        if "[SECTION s3]" in user:
             # Missing "summaries" dict -> triggers fallback for all units in batch 2
             return {}
         # Only return summary for s1; omit s2
@@ -253,7 +256,8 @@ def test_summarizers_cleaning_fallback_and_batches(
     single_calls: list[str] = []
 
     def fake_chat_text(system: str, user: str, temperature: float = 0.2, *, max_tokens: int | None = None, settings=None):
-        single_calls.append(user)
+        with call_lock:
+            single_calls.append(user)
         if "H2 > S2" in user:
             return "总结：S2 single fallback"
         return "   "  # forces fallback_extractive_summary for s3
@@ -325,26 +329,32 @@ def test_summarizers_graceful_degradation_and_error_propagation(
         ProviderResponseError("模型输出 JSON 解析失败", operation="LLM"),
         ProviderResponseError("模型输出达到长度上限，JSON 被截断。", operation="LLM"),
     ):
+        call_lock = threading.Lock()
         text_calls: list[str] = []
 
         def raise_resp_err(*_a, _err=err, **_kw):
             raise _err
 
         def fake_text(_sys: str, user: str, *_a, **_kw) -> str:
-            text_calls.append(user)
-            return f"摘要: Fallback text for call {len(text_calls)}"
+            with call_lock:
+                text_calls.append(user)
+            if "H2 > S1" in user:
+                return "摘要: Fallback text for s1"
+            if "H2 > S2" in user:
+                return "摘要: Fallback text for s2"
+            return "摘要: Fallback text for doc"
 
         monkeypatch.setattr(summarizers_mod, "chat_json", raise_resp_err)
         monkeypatch.setattr(summarizers_mod, "chat_text_sync", fake_text)
 
         sec_res = default_batch_section_summarizer("Doc Title", units)
         assert sec_res == {
-            "s1": "Fallback text for call 1",
-            "s2": "Fallback text for call 2",
+            "s1": "Fallback text for s1",
+            "s2": "Fallback text for s2",
         }
 
         doc_res = default_doc_summarizer(long_no_h2_tree, {})
-        assert doc_res == "Fallback text for call 3"
+        assert doc_res == "Fallback text for doc"
         assert len(text_calls) == 3
 
     # 2. ProviderTimeoutError & ProviderRateLimitError propagate cleanly without calling chat_text_sync

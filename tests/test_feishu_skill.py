@@ -1282,3 +1282,297 @@ def test_lark_client_resilience_retries_errors_and_validation(
     # 9. extract_doc_token URL with empty trailing path segment
     assert lc.extract_doc_token("https://example.com/") == "https://example.com/"
 
+
+def test_table_code_gfm_escaping_rowspan_emphasis_latex_and_blockquote() -> None:
+    from markdown_it import MarkdownIt
+
+    mod = _load_module()
+    xml = (
+        "<title>Advanced Table Fidelity</title>"
+        "<table>"
+        "<thead><tr>"
+        '<th rowspan="2"><p><b>模块 </b></p></th>'
+        '<th colspan="2"><p><i> 细节 </i> / <s>旧版 </s> / <u>下划线</u></p></th>'
+        "</tr>"
+        "<tr>"
+        "<th><p>说明与公式</p></th>"
+        "<th><p>代码实现</p></th>"
+        "</tr></thead>"
+        "<tbody>"
+        "<tr>"
+        "<td><p>Kernel</p></td>"
+        "<td>"
+        "<p><latex>a + b<br/>= c</latex></p>"
+        '<p>行内 <latex>x_0<br/>+ x_1</latex></p>'
+        '<ol start="3"><li><p>第三步</p></li><li seq="5"><p>第五步</p></li></ol>'
+        "<blockquote><p>关键提示</p></blockquote>"
+        "</td>"
+        "<td>"
+        '<pre lang="Python"><code>def f(**kwargs):<br/>    s = "\\n" + `hi`<br/>    y = _foo_ + __global__ + my_var + ~~bar~~<br/>    return arr[0](x) * 2</code></pre>'
+        "</td>"
+        "</tr>"
+        "<tr>"
+        '<td rowspan="2"><p>SpanEnd</p></td>'
+        "<td><p>R1C2</p></td>"
+        "<td><p>R1C3</p></td>"
+        "</tr>"
+        "<tr>"
+        "<td><p>R2C2</p></td>"
+        "<td><p>R2C3</p></td>"
+        "</tr>"
+        "</tbody>"
+        "</table>"
+    )
+    _, md = mod.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnTblAdv01",
+        source_url="https://feishu.cn/docx/doxcnTblAdv01",
+        img_map={},
+    )
+
+    assert "| **模块** | *细节*  / ~~旧版~~  / <u>下划线</u> |  |" in md
+    assert "|  | 说明与公式 | 代码实现 |" in md
+    assert "| SpanEnd | R1C2 | R1C3 |" in md
+    assert "|  | R2C2 | R2C3 |" in md
+    assert "$a + b = c$" in md
+    assert "行内 $x_0 + x_1$" in md
+    assert "3. 第三步<br>5. 第五步" in md
+    assert "▎ 关键提示" in md
+    assert "**模块 **" not in md
+    assert "~~旧版 ~~" not in md
+
+    # Verify GFM renderer keeps <pre><code> intact without <em>/<code>/<s>/<a> corruption
+    import html as html_mod
+
+    rendered = MarkdownIt("gfm-like").render(md)
+    assert "<em>foo</em>" not in rendered
+    assert "<s>bar</s>" not in rendered
+    assert "<code>hi</code>" not in rendered
+    assert '<a href="x">' not in rendered
+    unescaped = html_mod.unescape(rendered)
+    assert "def f(**kwargs):" in unescaped
+    assert 's = "\\n" + `hi`' in unescaped
+    assert "y = _foo_ + __global__ + my_var + ~~bar~~" in unescaped
+    assert "return arr[0](x) * 2" in unescaped
+
+
+def test_attachments_prefix_and_nested_reimport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import feishu_lib.lark_client as lc
+
+    mod = _load_module()
+    assert lc.compute_attachments_rel_prefix(None) == "../attachments"
+    assert lc.compute_attachments_rel_prefix("") == "attachments"
+    assert lc.compute_attachments_rel_prefix(".") == "attachments"
+    assert lc.compute_attachments_rel_prefix("triton") == "../attachments"
+    assert lc.compute_attachments_rel_prefix("triton/cuda") == "../../attachments"
+
+    vault = tmp_path / "vault"
+    nested_dir = vault / "docs" / "triton" / "cuda"
+    nested_dir.mkdir(parents=True)
+
+    def fake_run(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        if args[1] == "+fetch":
+            return {
+                "ok": True,
+                "data": {
+                    "document": {
+                        "document_id": "doxcnNested01",
+                        "content": '<title>Nested Doc</title><p><img src="imgTok001" alt="arch"/></p>',
+                    }
+                },
+            }
+        if args[1] == "+media-download":
+            out_p = Path(args[args.index("--output") + 1]).with_suffix(".png")
+            out_p.write_bytes(b"png-payload")
+            return {"ok": True, "data": {"saved_path": str(out_p)}}
+        raise AssertionError(f"Unexpected args: {args}")
+
+    monkeypatch.setattr(mod, "_run_lark_json", fake_run)
+    res = mod.import_feishu_doc(
+        "doxcnNested01", vault_root=vault, target_dir="triton/cuda", slug="feishu-nested"
+    )
+    assert res["target_dir"] == "triton/cuda"
+    assert res["target_rel_path"] == "triton/cuda/feishu-nested.md"
+    prep_txt = Path(res["prepared_md_path"]).read_text(encoding="utf-8")
+    assert "](../../attachments/feishu-doxcnNested01/" in prep_txt
+
+    # Re-importing a nested vault file preserves ../../attachments depth
+    nested_file = nested_dir / "feishu-nested.md"
+    nested_file.write_text(
+        "---\ntitle: Old\nkind: feishu\nsource_url: https://feishu.cn/docx/doxcnNested01\n"
+        "feishu_doc_token: doxcnNested01\n---\n\n# Old\n",
+        encoding="utf-8",
+    )
+    re_res = mod.reimport_vault_feishu_docs(vault, workers=1)
+    assert re_res["reimported_count"] == 1
+    assert "](../../attachments/feishu-doxcnNested01/" in nested_file.read_text(encoding="utf-8")
+
+
+def test_directory_import_drive_folder_and_wiki_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    offline_providers: None,
+) -> None:
+    import json
+    from aiwiki.vault import run_lint, scaffold
+    import feishu_lib.directory_import as di
+
+    mod = _load_module()
+    vault = tmp_path / "vault"
+    scaffold(vault)
+
+    # Mock Drive folder (with pagination, subfolder, shortcut, duplicate names, non-doc sheet, 1 failing doc)
+    # and Wiki subtree (parent doc + leaf doc + nested child subtree + non-doc child)
+    def fake_lark(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        cmd = tuple(args[:2])
+        if cmd == ("drive", "+inspect"):
+            url = args[args.index("--url") + 1]
+            if "fldRoot01" in url:
+                return {"ok": True, "data": {"title": "Triton Notes", "token": "fldRoot01", "type": "folder"}}
+            return {"ok": True, "data": {}}
+        if cmd == ("drive", "files"):
+            ftok = args[args.index("--folder-token") + 1]
+            ptok = args[args.index("--page-token") + 1] if "--page-token" in args else None
+            if ftok == "fldRoot01" and ptok is None:
+                return {
+                    "ok": True,
+                    "data": {
+                        "files": [
+                            {"token": "doxDocA", "name": "GEMM Guide", "type": "docx", "url": "https://feishu.cn/docx/doxDocA"},
+                            {"token": "doxDocA_dup", "name": "GEMM Guide", "type": "docx"},
+                            {"token": "scSub", "name": "Shortcut Doc", "type": "shortcut", "shortcut_info": {"target_token": "doxSc01", "target_type": "docx"}},
+                            {"token": "shtSkip", "name": "Bench Sheet", "type": "sheet"},
+                        ],
+                        "has_more": True,
+                        "next_page_token": "page2",
+                    },
+                }
+            if ftok == "fldRoot01" and ptok == "page2":
+                return {
+                    "ok": True,
+                    "data": {
+                        "files": [
+                            {"token": "fldSub01", "name": "CUDA Sub", "type": "folder"},
+                        ],
+                        "has_more": False,
+                    },
+                }
+            if ftok == "fldSub01":
+                return {
+                    "ok": True,
+                    "data": {
+                        "files": [
+                            {"token": "doxBadDoc", "name": "Broken Doc", "type": "docx"},
+                            {"token": "doxSubDoc", "name": "Sub Doc", "type": "docx"},
+                        ],
+                        "has_more": False,
+                    },
+                }
+        if cmd == ("wiki", "+node-get"):
+            return {
+                "ok": True,
+                "data": {
+                    "node": {
+                        "space_id": "sp123",
+                        "node_token": "wikRoot01",
+                        "obj_token": "doxWikiRoot",
+                        "obj_type": "docx",
+                        "title": "Wiki Kernel Hub",
+                        "has_child": True,
+                    }
+                },
+            }
+        if cmd == ("wiki", "+node-list"):
+            ptok = args[args.index("--parent-node-token") + 1]
+            if ptok == "wikRoot01":
+                return {
+                    "ok": True,
+                    "data": {
+                        "items": [
+                            {"node_token": "wikLeaf1", "obj_token": "doxWikiLeaf1", "obj_type": "docx", "title": "Leaf One", "has_child": False},
+                            {"node_token": "wikChildDir", "obj_token": "doxWikiSubRoot", "obj_type": "docx", "title": "Sub Topic", "has_child": True},
+                            {"node_token": "wikSheet1", "obj_token": "shtW1", "obj_type": "sheet", "title": "Ignore Sheet", "has_child": False},
+                        ]
+                    },
+                }
+            if ptok == "wikChildDir":
+                return {
+                    "ok": True,
+                    "data": {
+                        "items": [
+                            {"node_token": "wikNested", "obj_token": "doxWikiNested", "obj_type": "docx", "title": "Nested Leaf", "has_child": False},
+                        ]
+                    },
+                }
+        if cmd == ("docs", "+fetch"):
+            doc_arg = args[args.index("--doc") + 1]
+            if "doxBadDoc" in doc_arg:
+                raise RuntimeError("permission denied")
+            tok = doc_arg.rsplit("/", 1)[-1]
+            return {
+                "ok": True,
+                "data": {
+                    "document": {
+                        "document_id": tok,
+                        "content": f'<title>{tok}</title><p><img src="img_{tok}" alt="fig"/></p>',
+                    }
+                },
+            }
+        if cmd == ("docs", "+media-download"):
+            out_p = Path(args[args.index("--output") + 1]).with_suffix(".png")
+            out_p.write_bytes(b"fake-png-" + args[args.index("--token") + 1].encode("utf-8"))
+            return {"ok": True, "data": {"saved_path": str(out_p)}}
+        raise AssertionError(f"Unexpected lark call: {args}")
+
+    monkeypatch.setattr(mod, "_run_lark_json", fake_lark)
+
+    # 1. CLI Drive folder auto-detection (creates docs/triton-notes/ and docs/triton-notes/cuda-sub/)
+    rc = mod.main(["https://feishu.cn/drive/folder/fldRoot01", "--vault", str(vault), "--workers", "2", "--json"])
+    assert rc == 0
+    drive_res = json.loads(capsys.readouterr().out)
+    assert drive_res["root_dir"] == "triton-notes"
+    assert (vault / "docs" / "triton-notes").is_dir()
+    assert (vault / "docs" / "triton-notes" / "cuda-sub").is_dir()
+    assert drive_res["imported_count"] == 4
+    assert len(drive_res["failed"]) == 1
+    assert drive_res["failed"][0]["path"] == "triton-notes/cuda-sub/feishu-broken-doc.md"
+    assert len(drive_res["skipped"]) == 1
+    assert drive_res["indexed"] is True
+    # Duplicate slug disambiguation & nested ../../attachments link check
+    assert (vault / "docs" / "triton-notes" / "feishu-gemm-guide.md").is_file()
+    assert (vault / "docs" / "triton-notes" / "feishu-gemm-guide-2.md").is_file()
+    sub_txt = (vault / "docs" / "triton-notes" / "cuda-sub" / "feishu-sub-doc.md").read_text(encoding="utf-8")
+    assert "](../../attachments/feishu-doxSubDoc/" in sub_txt
+
+    # 2. Wiki subtree import with --recursive and --no-index
+    rc_w = mod.main(["https://feishu.cn/wiki/wikRoot01", "--recursive", "--vault", str(vault), "--no-index", "--json"])
+    assert rc_w == 0
+    wiki_res = json.loads(capsys.readouterr().out)
+    assert wiki_res["root_dir"] == "wiki-kernel-hub"
+    assert wiki_res["imported_count"] == 4
+    assert wiki_res["indexed"] is False
+    assert (vault / "docs" / "wiki-kernel-hub" / "feishu-leaf-one.md").is_file()
+    assert (vault / "docs" / "wiki-kernel-hub" / "sub-topic" / "feishu-nested-leaf.md").is_file()
+
+    # Validate entire vault has 0 lint errors (all nested attachment links resolve cleanly)
+    lint_res = run_lint(vault)
+    assert lint_res["ok"] is True
+
+    # 3. Missing --vault error for folder import + direct import_feishu_directory --dir override
+    with pytest.raises(SystemExit):
+        mod.main(["https://feishu.cn/drive/folder/fldRoot01"])
+
+    custom_res = di.import_feishu_directory(
+        "https://feishu.cn/wiki/wikRoot01",
+        vault_root=vault,
+        target_dir="custom/wiki-dir",
+        auto_index=False,
+        run_lark_fn=fake_lark,
+    )
+    assert custom_res["root_dir"] == "custom/wiki-dir"
+    assert (vault / "docs" / "custom" / "wiki-dir" / "feishu-leaf-one.md").is_file()
+
+

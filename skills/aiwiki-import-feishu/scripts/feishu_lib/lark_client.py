@@ -16,6 +16,8 @@ from aiwiki.fs_utils import archive_bytes_dedup, sanitize_segment
 from feishu_lib.whiteboard import trim_whiteboard_whitespace
 
 _TOKEN_URL_RE = re.compile(r"/(?:docx|wiki)/([A-Za-z0-9]+)")
+_FOLDER_URL_RE = re.compile(r"/drive/folder/([A-Za-z0-9]+)")
+_WIKI_URL_RE = re.compile(r"/wiki/([A-Za-z0-9]+)")
 _TRANSIENT_LARK_MARKERS = (
     "429",
     "99991400",
@@ -137,7 +139,40 @@ def extract_doc_token(doc_or_url: str) -> str:
     return raw
 
 
-def archive_file_dedup(src_file: Path, bucket_dir: Path, bucket: str) -> str:
+def extract_folder_token(url_or_token: str) -> str | None:
+    """Extract Feishu Drive folder token from a `/drive/folder/<token>` URL if present."""
+    m = _FOLDER_URL_RE.search(url_or_token.strip())
+    return m.group(1) if m else None
+
+
+def is_feishu_folder_url(url_or_token: str) -> bool:
+    """Return True if `url_or_token` is a Feishu Drive folder URL."""
+    return extract_folder_token(url_or_token) is not None
+
+
+def is_feishu_wiki_url(url_or_token: str) -> bool:
+    """Return True if `url_or_token` is a Feishu Wiki node URL."""
+    return _WIKI_URL_RE.search(url_or_token.strip()) is not None
+
+
+def compute_attachments_rel_prefix(target_dir: str | None) -> str:
+    """Compute relative path prefix from `<vault>/docs/<target_dir>/<doc>.md` to `docs/attachments`."""
+    if target_dir is None:
+        return "../attachments"
+    cleaned = target_dir.replace("\\", "/").strip("/")
+    if not cleaned or cleaned == ".":
+        return "attachments"
+    depth = len([seg for seg in cleaned.split("/") if seg and seg != "."])
+    return ("../" * depth) + "attachments" if depth > 0 else "attachments"
+
+
+def archive_file_dedup(
+    src_file: Path,
+    bucket_dir: Path,
+    bucket: str,
+    *,
+    attachments_rel_prefix: str = "../attachments",
+) -> str:
     """Archive a local media file into bucket_dir with SHA-256 deduplication."""
     dest_path, _, _ = archive_bytes_dedup(
         src_file.read_bytes(),
@@ -146,7 +181,7 @@ def archive_file_dedup(src_file: Path, bucket_dir: Path, bucket: str) -> str:
         default_stem="asset",
         default_ext=".png",
     )
-    return f"../attachments/{bucket}/{dest_path.name}"
+    return f"{attachments_rel_prefix}/{bucket}/{dest_path.name}"
 
 
 def fetch_feishu_doc(
@@ -187,6 +222,7 @@ def download_media_item(
     bucket_dir: Path,
     bucket: str,
     *,
+    attachments_rel_prefix: str = "../attachments",
     run_lark_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Download and archive a Feishu image or whiteboard, using bucket_dir cache when present."""
@@ -200,7 +236,7 @@ def download_media_item(
                     p for p in bucket_dir.glob(f"*-{sanitized_prefix}-*") if p.is_file()
                 )
         if cached:
-            return token, f"../attachments/{bucket}/{cached[0].name}"
+            return token, f"{attachments_rel_prefix}/{bucket}/{cached[0].name}"
 
     out_prefix = tmp_dir / f"{media_type}-{idx}-{token[:8]}"
     args = ["docs", "+media-download", "--as", "user", "--token", token, "--output", str(out_prefix)]
@@ -219,4 +255,98 @@ def download_media_item(
         saved = candidates[0]
     if media_type == "whiteboard":
         trim_whiteboard_whitespace(saved)
-    return token, archive_file_dedup(saved, bucket_dir, bucket)
+    return token, archive_file_dedup(
+        saved, bucket_dir, bucket, attachments_rel_prefix=attachments_rel_prefix
+    )
+
+
+def inspect_feishu_resource(
+    url_or_token: str,
+    *,
+    resource_type: str | None = None,
+    run_lark_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Inspect a Feishu Drive/Wiki URL or token via `lark-cli drive +inspect`."""
+    runner = run_lark_fn or run_lark_json
+    args = ["drive", "+inspect", "--as", "user", "--url", url_or_token, "--format", "json"]
+    if resource_type:
+        args.extend(["--type", resource_type])
+    res = runner(args, timeout=60.0)
+    data = res.get("data") if isinstance(res, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def list_drive_folder_items(
+    folder_token: str,
+    *,
+    run_lark_fn: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """List all items inside a Feishu Drive folder across pages."""
+    runner = run_lark_fn or run_lark_json
+    items: list[dict[str, Any]] = []
+    page_token: str | None = None
+    while True:
+        args = [
+            "drive", "files", "list", "--as", "user",
+            "--folder-token", folder_token, "--page-size", "200", "--format", "json",
+        ]
+        if page_token:
+            args.extend(["--page-token", page_token])
+        res = runner(args, timeout=60.0)
+        data = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res
+        if not isinstance(data, dict):
+            break
+        files = data.get("files")
+        if isinstance(files, list):
+            items.extend(it for it in files if isinstance(it, dict))
+        if not data.get("has_more"):
+            break
+        nxt = str(data.get("next_page_token") or "").strip()
+        if not nxt or nxt == page_token:
+            break
+        page_token = nxt
+    return items
+
+
+def get_wiki_node(
+    node_or_url: str,
+    *,
+    run_lark_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fetch Feishu Wiki node metadata via `lark-cli wiki +node-get`."""
+    runner = run_lark_fn or run_lark_json
+    res = runner(
+        ["wiki", "+node-get", "--as", "user", "--node-token", node_or_url, "--format", "json"],
+        timeout=60.0,
+    )
+    data = res.get("data") if isinstance(res, dict) else None
+    if isinstance(data, dict):
+        node = data.get("node")
+        if isinstance(node, dict):
+            return node
+        return data
+    return {}
+
+
+def list_wiki_child_nodes(
+    space_id: str,
+    parent_node_token: str,
+    *,
+    run_lark_fn: Callable[..., dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """List child nodes under a Wiki parent node via `lark-cli wiki +node-list --page-all`."""
+    runner = run_lark_fn or run_lark_json
+    res = runner(
+        [
+            "wiki", "+node-list", "--as", "user",
+            "--space-id", space_id,
+            "--parent-node-token", parent_node_token,
+            "--page-all", "--format", "json",
+        ],
+        timeout=60.0,
+    )
+    data = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res
+    if not isinstance(data, dict):
+        return []
+    raw_items = data.get("items") or data.get("nodes") or []
+    return [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []

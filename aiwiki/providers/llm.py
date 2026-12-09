@@ -6,12 +6,10 @@ from collections.abc import Callable
 import json
 import os
 import re
+import sys
 import threading
 import time
 from typing import Any, TypeVar
-
-from openai import APIError, OpenAI
-import httpx
 
 from aiwiki.errors import ProviderError, ProviderResponseError
 from aiwiki.providers import rpc
@@ -19,14 +17,20 @@ from aiwiki.providers.protocols import LLMProvider
 from aiwiki.settings import ProviderSettings, Settings
 
 _T = TypeVar("_T")
+OpenAI: Any = None
 
 
 def _get_openai_client(
     base_url: str | None, api_key: str | None, *, timeout_sec: float = 60.0, connect_timeout_sec: float = 10.0
 ) -> Any:
     """Return a cached thread-safe OpenAI client keyed by endpoint and timeouts."""
+    cls = OpenAI
+    if cls is None:
+        from openai import OpenAI as _OpenAI
+
+        cls = _OpenAI
     return rpc.get_openai_client(
-        base_url, api_key, timeout_sec=timeout_sec, connect_timeout_sec=connect_timeout_sec, openai_cls=OpenAI
+        base_url, api_key, timeout_sec=timeout_sec, connect_timeout_sec=connect_timeout_sec, openai_cls=cls
     )
 
 
@@ -44,7 +48,14 @@ def non_retryable_api_error(exc: ProviderError) -> BaseException | None:
     if exc.retryable:
         return None
     cause = exc.__cause__
-    if isinstance(cause, (APIError, httpx.HTTPStatusError)) and not rpc.is_retryable_exception(cause):
+    err_types: list[type[BaseException]] = []
+    openai_mod = sys.modules.get("openai")
+    if openai_mod is not None:
+        err_types.append(openai_mod.APIError)
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is not None:
+        err_types.append(httpx_mod.HTTPStatusError)
+    if err_types and isinstance(cause, tuple(err_types)) and not rpc.is_retryable_exception(cause):
         return cause
     return None
 

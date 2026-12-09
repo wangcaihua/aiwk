@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-from aiwiki.indexing.antichurn import (
-    IndexStats,
-    SectionMatcher,
-    check_similarity_threshold,
-    is_minor_text_edit,
-    text_similarity,
-)
-from aiwiki.indexing.pipeline import (
-    DocWorkResult,
-    index_vault,
-    process_single_document,
-)
-from aiwiki.indexing.summarizers import (
-    clean_one_line_summary,
-    default_batch_section_summarizer,
-    default_doc_summarizer,
-    fallback_extractive_summary,
-    get_summary_signature,
-)
+from importlib import import_module
+from typing import Any
+
+_EXPORTS: dict[str, str] = {
+    "IndexStats": "aiwiki.indexing.antichurn",
+    "SectionMatcher": "aiwiki.indexing.antichurn",
+    "check_similarity_threshold": "aiwiki.indexing.antichurn",
+    "is_minor_text_edit": "aiwiki.indexing.antichurn",
+    "text_similarity": "aiwiki.indexing.antichurn",
+    "DocWorkResult": "aiwiki.indexing.pipeline",
+    "index_vault": "aiwiki.indexing.pipeline",
+    "process_single_document": "aiwiki.indexing.pipeline",
+    "render_index_output": "aiwiki.indexing.pipeline",
+    "clean_one_line_summary": "aiwiki.indexing.summarizers",
+    "default_batch_section_summarizer": "aiwiki.indexing.summarizers",
+    "default_doc_summarizer": "aiwiki.indexing.summarizers",
+    "fallback_extractive_summary": "aiwiki.indexing.summarizers",
+    "get_summary_signature": "aiwiki.indexing.summarizers",
+}
 
 __all__ = [
     "DocWorkResult",
@@ -35,5 +35,13 @@ __all__ = [
     "index_vault",
     "is_minor_text_edit",
     "process_single_document",
+    "render_index_output",
     "text_similarity",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    mod_name = _EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module(mod_name), name)

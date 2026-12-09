@@ -1,4 +1,4 @@
-from aiwiki.cli import app
+from aiwiki.entry import main
 
 if __name__ == "__main__":
-    app()
+    raise SystemExit(main())

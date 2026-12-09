@@ -14,7 +14,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPTS_DIR.parents[2]
@@ -22,12 +22,15 @@ for _p in (str(_SCRIPTS_DIR), str(_REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from aiwiki.fs_utils import atomic_write_text, iter_indexable_docs, make_slug  # noqa: E402
+from aiwiki.fs_utils import atomic_write_text, iter_indexable_docs, make_slug, normalize_rel_path  # noqa: E402
 from aiwiki.parsing.frontmatter import split_frontmatter  # noqa: E402
+from feishu_lib.directory_import import import_feishu_directory  # noqa: E402
 from feishu_lib.lark_client import (  # noqa: E402
+    compute_attachments_rel_prefix,
     download_media_item,
     extract_doc_token,
     fetch_feishu_doc,
+    is_feishu_folder_url,
     run_lark_json,
 )
 from feishu_lib.whiteboard import trim_vault_whiteboards, trim_whiteboard_whitespace  # noqa: E402
@@ -86,14 +89,18 @@ def import_feishu_doc(
     *,
     vault_root: Path | None = None,
     slug: str | None = None,
+    target_dir: str | None = None,
     out_dir: Path | None = None,
     workers: int = 4,
+    run_lark_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fetch a Feishu document, download media concurrently, and write prepared.md."""
-    doc_token, xml_content, source_url = fetch_feishu_doc(doc_or_url, run_lark_fn=_run_lark_json)
+    lark_fn = run_lark_fn or _run_lark_json
+    doc_token, xml_content, source_url = fetch_feishu_doc(doc_or_url, run_lark_fn=lark_fn)
     bucket = f"feishu-{doc_token}"
     work_dir, bucket_dir = _resolve_feishu_dirs(bucket, vault_root, out_dir)
     table_count, media_tasks = _collect_media_tasks(xml_content)
+    att_prefix = compute_attachments_rel_prefix(target_dir)
 
     img_map: dict[str, str] = {}
     if media_tasks:
@@ -106,7 +113,8 @@ def import_feishu_doc(
                     pool.submit(
                         download_media_item,
                         tok, mtype, idx, tmp_dir, bucket_dir, bucket,
-                        run_lark_fn=_run_lark_json,
+                        attachments_rel_prefix=att_prefix,
+                        run_lark_fn=lark_fn,
                     )
                     for idx, (tok, mtype) in enumerate(media_tasks, start=1)
                 ]
@@ -120,12 +128,18 @@ def import_feishu_doc(
     final_slug = slug or f"feishu-{make_slug(title_txt, default=doc_token[:12].lower())}"
     prepared_path = work_dir / "prepared.md"
     atomic_write_text(prepared_path, prepared_md)
-    return {
+    result: dict[str, Any] = {
         "title": title_txt, "slug": final_slug, "doc_token": doc_token,
         "source_url": source_url, "bucket": bucket, "downloaded_images": img_map,
         "prepared_md_path": str(prepared_path), "table_count": table_count,
         "chars": len(prepared_md),
     }
+    if target_dir is not None:
+        norm_dir = normalize_rel_path(target_dir).strip("/")
+        norm_dir = "" if norm_dir == "." else norm_dir
+        result["target_dir"] = norm_dir
+        result["target_rel_path"] = f"{norm_dir}/{final_slug}.md" if norm_dir else f"{final_slug}.md"
+    return result
 
 
 def _collect_reimport_targets(
@@ -156,7 +170,11 @@ def _reimport_single_doc(
 ) -> dict[str, Any]:
     doc_path, source_url, orig_text, orig_fm = item
     slug = doc_path.stem
-    res = import_feishu_doc(source_url, vault_root=vault_path, slug=slug, workers=2)
+    rel_dir = doc_path.parent.relative_to(vault_path / "docs").as_posix()
+    target_dir = "" if rel_dir == "." else rel_dir
+    res = import_feishu_doc(
+        source_url, vault_root=vault_path, slug=slug, target_dir=target_dir, workers=2
+    )
     prepared_md = Path(res["prepared_md_path"]).read_text(encoding="utf-8")
     final_md = render_markdown_with_frontmatter(
         prepared_md,
@@ -215,9 +233,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fetch a Feishu doc, concurrently archive media, and emit compliant Markdown."
     )
-    parser.add_argument("doc", nargs="?", default=None, help="Feishu doc URL or token")
+    parser.add_argument("doc", nargs="?", default=None, help="Feishu doc/folder/wiki URL or token")
     parser.add_argument("--vault", type=Path, default=None, help="Target AIWiki vault root")
     parser.add_argument("--slug", default=None, help="Target slug (defaults to feishu-<title-slug>)")
+    parser.add_argument("--dir", "-d", default=None, help="Target directory inside <vault>/docs/ (e.g. triton)")
+    parser.add_argument("--folder", action="store_true", help="Treat input as a Feishu Drive folder")
+    parser.add_argument("--recursive", action="store_true", help="Recursively import a Drive folder or Wiki subtree")
+    parser.add_argument("--no-index", action="store_true", help="Skip indexing after directory import")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output dir for prepared.md")
     parser.add_argument("--workers", type=int, default=None, help="Concurrent workers")
     parser.add_argument("--trim-whiteboards", action="store_true", help="Batch auto-crop whiteboard images")
@@ -254,8 +276,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.doc:
         parser.error("the following arguments are required: doc (unless --trim-whiteboards or --reimport-vault is passed)")
+    if args.folder or args.recursive or is_feishu_folder_url(args.doc):
+        if args.vault is None:
+            parser.error("--vault is required for directory/folder import")
+        res = import_feishu_directory(
+            args.doc,
+            vault_root=args.vault,
+            target_dir=args.dir,
+            force_folder=bool(args.folder),
+            workers=args.workers if args.workers is not None else 4,
+            auto_index=not args.no_index,
+            import_doc_fn=import_feishu_doc,
+            run_lark_fn=_run_lark_json,
+        )
+        print(
+            json.dumps(res, ensure_ascii=False, indent=2)
+            if args.json
+            else f"Imported {res['imported_count']} docs into {res['vault_dir_path']} (indexed={res['indexed']})"
+        )
+        return 0
     res = import_feishu_doc(
-        args.doc, vault_root=args.vault, slug=args.slug, out_dir=args.out_dir,
+        args.doc, vault_root=args.vault, slug=args.slug, target_dir=args.dir, out_dir=args.out_dir,
         workers=args.workers if args.workers is not None else 4,
     )
     print(

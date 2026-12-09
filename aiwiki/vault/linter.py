@@ -266,3 +266,34 @@ def run_lint(vault_root: Path | str, *, fix_links: bool = False) -> dict[str, An
             "fixed_links": len(fixed),
         },
     }
+
+
+def render_lint_output(res: dict[str, Any], *, console: Any | None = None) -> None:
+    """Render lint summary and issue table to a Rich console."""
+    if console is None:
+        from rich.console import Console
+
+        console = Console()
+    summary = res["summary"]
+    color = "green" if res["ok"] else "yellow"
+    console.print(
+        f"[{color}]Lint 完成：[/{color}]docs={summary['total_docs']}, "
+        f"errors={summary['errors']}, broken_links={summary['broken_links']}, "
+        f"missing_attachments={summary['missing_attachments']}, fixed={summary['fixed_links']}"
+    )
+    if res["issues"]:
+        from rich.table import Table
+
+        table = Table(title="Lint 问题清单")
+        table.add_column("级别", justify="center")
+        table.add_column("类型", style="cyan")
+        table.add_column("路径")
+        table.add_column("说明")
+        for issue in res["issues"]:
+            table.add_row(
+                str(issue.get("severity", "")),
+                str(issue.get("code", "")),
+                str(issue.get("path", "")),
+                str(issue.get("message", "")),
+            )
+        console.print(table)

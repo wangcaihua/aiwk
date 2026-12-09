@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from aiwiki.errors import VaultNotInitializedError
-from aiwiki.parsing import parse_str_list
+from aiwiki.parsing.frontmatter import parse_str_list
 from aiwiki.storage import DocCatalogItem, IndexStore
 
 
@@ -93,3 +93,41 @@ def build_catalog_view(
         "documents": items,
         "catalog_markdown": render_catalog_markdown(docs),
     }
+
+
+def render_catalog_table(
+    res: dict[str, Any],
+    prefix: str | None,
+    *,
+    console: Any | None = None,
+) -> None:
+    """Render L1 catalog summary table to a Rich console."""
+    if console is None:
+        from rich.console import Console
+
+        console = Console()
+    docs = res["documents"]
+    if not docs:
+        console.print("[yellow]当前 SQLite 摘要库为空，请先运行 `aiwiki index`。[/yellow]")
+        return
+    from rich.table import Table
+
+    table = Table(
+        title=f"L1 全局文档摘要目录（共 {res['total_docs']} 篇）"
+        + (f" · 目录={prefix}" if prefix else "")
+    )
+    table.add_column("#", justify="center", style="dim")
+    table.add_column("文档 / 路径", style="cyan")
+    table.add_column("规模", justify="right")
+    table.add_column("H2 章节数", justify="center")
+    table.add_column("L1 全文摘要")
+    for idx, item in enumerate(docs, start=1):
+        loc = f"{item['title']}\n[dim]{item['path']}[/dim]"
+        table.add_row(
+            str(idx),
+            loc,
+            f"{item['char_count']:,} 字",
+            str(len(item["h2_sections"])),
+            str(item.get("summary") or ""),
+        )
+    console.print(table)

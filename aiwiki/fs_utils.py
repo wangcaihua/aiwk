@@ -9,7 +9,6 @@ from typing import Any, Callable, Iterator
 import urllib.parse
 
 from aiwiki.errors import InvalidDocPathError
-from aiwiki.http_utils import download_url_bytes, is_http_url
 
 IGNORED_DIRS = frozenset({".obsidian", "attachments", "stylesheets", ".git"})
 ATTACHMENT_EXTS = frozenset({
@@ -87,6 +86,24 @@ def resolve_vault_doc_path(vault_root: Path | str, raw_path: str) -> tuple[Path,
     if not rel_posix or rel_posix == ".":
         raise InvalidDocPathError(f"Document path must point to a file inside docs/: {raw_path!r}")
     return abs_target, normalize_rel_path(rel_posix)
+
+
+def exact_case_doc_exists(vault_root: Path | str, raw_path: str) -> bool:
+    """Return True iff `raw_path` exists inside `docs/` with exact case on every path segment."""
+    vault = Path(vault_root).resolve()
+    abs_p, norm_rel = resolve_vault_doc_path(vault, raw_path)
+    if not abs_p.is_file():
+        return False
+    cur = (vault / "docs").resolve()
+    for part in Path(norm_rel).parts:
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in names:
+            return False
+        cur = cur / part
+    return cur.is_file()
 
 
 def resolve_relative_path(src_path: str, raw_target: str) -> str | None:
@@ -272,3 +289,24 @@ def git_stdout(cwd: Path | str, args: list[str], *, timeout: int = 10) -> str | 
 def is_git_worktree(cwd: Path | str) -> bool:
     """Return True iff `cwd` is inside a git work tree."""
     return git_stdout(cwd, ["rev-parse", "--is-inside-work-tree"]) == "true"
+
+
+def default_vault() -> Path:
+    """Resolve default vault root: $AIWIKI_VAULT / $AIWIKI_VAULT_ROOT > upward .aiwiki/ > ./wiki_out."""
+    for env_key in ("AIWIKI_VAULT", "AIWIKI_VAULT_ROOT"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return Path(val).expanduser()
+    cwd = Path.cwd().resolve()
+    for parent in (cwd, *cwd.parents):
+        if (parent / ".aiwiki").is_dir():
+            return parent
+    return Path("wiki_out")
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("download_url_bytes", "is_http_url"):
+        from aiwiki import http_utils
+
+        return getattr(http_utils, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

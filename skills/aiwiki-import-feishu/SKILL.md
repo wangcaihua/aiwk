@@ -16,7 +16,7 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) u
 
 ## Bundled Assets
 
-- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, automatically crops excessive blank canvas whitespace on Feishu `<whiteboard>` preview images down to a tight 24px uniform margin, supports `--trim-whiteboards --vault <vault_root> --json` for batch-trimming existing Vault whiteboards and `--reimport-vault --vault <vault_root> --workers 6 --json` for concurrently re-importing all `kind: feishu` Vault source docs while preserving non-empty `tags`/`aliases`, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, preserves rich intra-table line breaks (`<br>`), lists (`• ` / `1. ` / `☑ ` with `&nbsp;&nbsp;` nesting), nested tables, and `<pre><code class="language-...">` table code blocks, and emits compliant `prepared.md` in one shot)
+- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, automatically computes relative `../` attachment paths for nested `--dir` subdirectories, automatically crops excessive blank canvas whitespace on Feishu `<whiteboard>` preview images down to a tight 24px uniform margin, supports `--folder` / `--recursive` (and auto-detects `/drive/folder/...` URLs) to mirror Feishu Drive folders and Wiki subtrees into matching `<vault>/docs/<folder-slug>/` directories, supports `--trim-whiteboards --vault <vault_root> --json` and `--reimport-vault --vault <vault_root> --workers 6 --json`, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, preserves rich intra-table line breaks (`<br>`), lists (`• ` / `1. ` / `☑ ` with `&nbsp;&nbsp;` nesting and `<ol start>`/`<li seq>`), `rowspan`/`colspan` grid alignment, cell `<blockquote>` (`▎ `), whitespace-safe bold/italic/strikethrough/underline, `<latex>` line breaks, nested tables, and GFM-escaped `<pre><code class="language-...">` table code blocks, and emits compliant `prepared.md` in one shot)
 - Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
@@ -35,7 +35,18 @@ Run the bundled deterministic script to fetch the Feishu doc, concurrently downl
 ```bash
 python scripts/import_feishu.py <feishu-url-or-token> \
   --vault <vault_root> \
+  [--dir <subdir>] \
   --json
+```
+
+When `<feishu-url-or-token>` is a **Drive folder** (`.../drive/folder/...`) or a **Wiki parent node** (`--recursive`), `import_feishu.py` creates the corresponding directory `<vault_root>/docs/<folder-slug>/` (or `--dir <subdir>`, mirroring nested subfolders), imports all documents concurrently with matching relative `../attachments/...` paths, and runs a single batch index:
+
+```bash
+# Drive folder (auto-detected) — creates docs/<folder-slug>/...
+python scripts/import_feishu.py https://feishu.cn/drive/folder/<folder_token> --vault <vault_root> --json
+
+# Wiki parent node subtree — creates docs/<node-slug>/...
+python scripts/import_feishu.py https://feishu.cn/wiki/<wiki_token> --recursive --vault <vault_root> --json
 ```
 
 To batch-crop excessive whitespace on existing whiteboard images already archived in a Vault (updating `-[0-9a-f]{8}` SHA-256 filenames and relative Markdown links in place), or to concurrently re-import all existing `kind: feishu` documents under `docs/sources/` (hitting local attachment caches and preserving non-empty frontmatter `tags` / `aliases`):
@@ -55,32 +66,44 @@ aiwiki lint --json
 
 ---
 
-## Batch / Directory & Wiki-Tree Import (Parallel Multi-Agent Strategy)
+## Batch / Directory & Wiki-Tree Import (Directory Mirroring + Parallel Strategy)
 
-When the user provides a **Feishu Drive folder** (`drive/folder/...`) or a **Wiki parent node / space** (`wiki/...` with child pages), **MUST NOT** process dozens of documents serially in a single context. Fan out **1 worker per document** in parallel:
+When the user provides a **Feishu Drive folder** (`drive/folder/...`) or a **Wiki parent node / space** (`wiki/...` with child pages), **MUST create a matching directory `<vault_root>/docs/<folder-slug>/` in the Vault** (mirroring nested subfolders `<folder-slug>/<subfolder>/`) instead of dumping files flat into `docs/sources/`.
 
-### 1. Discover & Assign Unique Slugs (Main Agent / Coordinator)
-Enumerate all target documents in the folder or Wiki subtree first:
-- **Drive folder**: list child `docx` / `wiki` files via `lark-drive` (`lark-cli drive ...`) or Feishu Drive API.
-- **Wiki subtree**: traverse child nodes via `lark-wiki` (`lark-cli wiki ...`) or Feishu Wiki API.
-- Assign each document a **unique semantic slug** (`feishu-<semantic-slug>`) upfront so parallel workers never collide on output filenames.
+### Option A: 1-Command Directory / Wiki-Tree Import (Recommended)
+Run `import_feishu.py` directly on the Drive folder URL (auto-detected) or Wiki node URL with `--recursive` (optionally override the Vault directory name with `--dir <dir_name>`):
+```bash
+# Drive folder -> creates <vault>/docs/<folder-slug>/
+python scripts/import_feishu.py <drive-folder-url> --vault <vault_root> --workers 6 --json
 
-### 2. Parallel Execution (1 Worker / Subagent per Document)
+# Wiki subtree -> creates <vault>/docs/<wiki-node-slug>/
+python scripts/import_feishu.py <wiki-node-url> --recursive --vault <vault_root> --workers 6 --json
+```
+Then run `aiwiki lint --json` to confirm 0 errors.
+
+### Option B: Parallel Multi-Agent Strategy (For Very Large Trees / Custom Slugs)
+When orchestrating dozens of documents across parallel agents, fan out **1 worker per document** while preserving the target directory `<target_dir>`:
+
+#### 1. Discover & Assign Directory + Unique Slugs (Main Agent / Coordinator)
+- Enumerate all target documents in the folder or Wiki subtree via `lark-drive` (`lark-cli drive files list`) or `lark-wiki` (`lark-cli wiki +node-list`).
+- Derive a root directory `<dir_slug>` from the Feishu folder/node title (e.g., `triton`, `cuda-notes`, mirroring nested subfolders as `<dir_slug>/<sub_slug>`), create `<vault_root>/docs/<dir_slug>/`, and assign each document a **unique semantic slug** (`feishu-<semantic-slug>`) inside its `<target_dir>`.
+
+#### 2. Parallel Execution (1 Worker / Subagent per Document)
 Choose the parallelization primitive supported by your Agent runtime:
 - **Antigravity (with `/swarm`)**:
-  - Spawn a Swarm with **1 worker per document** (or a sharded worker pool via `tasks` if > 8 docs), each owning its assigned `(doc_url_or_token, slug)`.
-  - Each worker runs:
+  - Spawn a Swarm with **1 worker per document** (or a sharded worker pool via `tasks` if > 8 docs), each owning its assigned `(doc_url_or_token, target_dir, slug)`.
+  - Each worker passes `--dir <target_dir>` so attachment links automatically use the exact `../` depth, and writes with `--no-index`:
     ```bash
-    python scripts/import_feishu.py <doc_url_or_token> --vault <vault_root> --slug <assigned_slug> --json
-    aiwiki write sources/<assigned_slug>.md --file <prepared_md_path> --no-index --json
+    python scripts/import_feishu.py <doc_url_or_token> --vault <vault_root> --dir <target_dir> --slug <assigned_slug> --json
+    aiwiki write <target_dir>/<assigned_slug>.md --file <prepared_md_path> --no-index --json
     ```
-  - **Important**: Pass `--no-index` on parallel worker writes so workers write raw Markdown files concurrently without contending on SQLite / `catalog.md`.
+  - **Important**: Pass `--no-index` on parallel worker writes so workers write raw Markdown files concurrently without contending on SQLite.
 - **Other Agent Runtimes without Swarm (Claude Code, Codex, Cursor, OpenCode, etc.)**:
-  - Launch parallel **Subagents** (`Agent` / `invoke_subagent` / parallel tool calls), **1 subagent per document**, executing the exact same `import_feishu.py` + `aiwiki write --no-index` commands with its assigned unique slug.
+  - Launch parallel **Subagents** (`Agent` / `invoke_subagent` / parallel tool calls), **1 subagent per document**, executing the exact same `import_feishu.py --dir <target_dir>` + `aiwiki write <target_dir>/<assigned_slug>.md --no-index` commands.
 - **Single-Agent Fallback**: If neither Swarm nor Subagents are available, loop sequentially with `--no-index`.
 
-### 3. Single Batch Index & Lint (Coordinator)
-After all workers/subagents complete, run **one** batch incremental index (generating L2/L1 summaries, L1 hybrid vectors/BM25, and `docs/catalog.md`) and **one** validation pass:
+#### 3. Single Batch Index & Lint (Coordinator)
+After all workers/subagents complete, run **one** batch incremental index (generating L2/L1 summaries and L1 hybrid vectors/BM25) and **one** validation pass:
 ```bash
 aiwiki index --json
 aiwiki lint --json
@@ -117,11 +140,11 @@ aiwiki media put <local-image-path> --bucket feishu-<token> --json
 
 - **Headings**: Ensure a single `# H1` matching frontmatter `title`, followed by logical `## H2` sections for clean chunk alignment and `aiwiki read --section` support.
 - **Code blocks**: All standalone code blocks (`<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>`, including those nested inside callouts, blockquotes, columns, or list items) MUST use fenced Markdown code blocks (` ```<lang>\n<code>\n``` `, or ` ````<lang> ` if the code itself contains triple backticks) with normalized lowercase GFM language tags (e.g., `cpp`, `cuda`, `python`, `ptx`, `bash`, or fallback `text`). Never emit multi-line single-backtick code spans, trailing double spaces (`  \n`) inside code, or inline `**bold**` / `*italic*` markers inside code.
-- **Rich GFM tables (intra-cell line breaks, lists, code blocks & nested tables)**:
-  - **Line breaks & multiple blocks**: Join multiple paragraphs/blocks and `<br/>` inside `<td>`/`<th>` with `<br>` on a single physical table row line (no double spaces before `<br>`, zero raw `\n` inside cells).
-  - **Intra-cell lists**: Do NOT wrap cell lists in raw HTML `<ul><li>...</li></ul>` (which disables CommonMark inline Markdown parsing for `**bold**`, `` `code` ``, `$math$`, and `[link](url)`). Render depth-0 unordered items as `• <item>`, ordered items as `1. <item>`, `2. <item>`, ..., checkboxes as `☑ <item>` / `☐ <item>`, and nested `depth >= 1` items prefixed with `"&nbsp;&nbsp;" * depth` + (`◦ <item>` or `1) <item>`), joined by `<br>`.
-  - **Intra-cell code blocks**: Render `<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>` inside table cells as single-line `<pre><code class="language-<lang>">...</code></pre>` with `<br>` for newlines (preserving 4-space indentation and blank lines `<br><br>`), HTML-escaping `&`, `<`, `>`, escaping `|` as `&#124;` (so GFM pipe splitters never split on `|` and code displays clean `|` without `\|`), and escaping `$` as `&#36;` (so math parsers never corrupt `$1` / `$PATH`). Escape unescaped `|` outside `<pre><code>` as `\|`.
-  - **Colspan & nested tables**: Expand `colspan="k"` (`k > 1`) with `k - 1` trailing empty cells using `max(len(row))` across `<thead>`/`<tbody>`/`<tfoot>`/direct `<tr>` rows so data columns are never truncated, and preserve `<table>` blocks nested inside `<callout>`, `<blockquote>`, `<grid>/<column>`, or `<li>`.
+- **Rich GFM tables (intra-cell line breaks, lists, code blocks, spans & nested containers)**:
+  - **Line breaks & multiple blocks**: Join multiple paragraphs/blocks and `<br/>` inside `<td>`/`<th>` with `<br>` on a single physical table row line (no double spaces before `<br>`, zero raw `\n` inside cells). Trim leading/trailing whitespace outside `**bold**` / `*italic*` / `~~strike~~` markers so `<b>word </b>` becomes `**word** ` instead of broken `**word **`.
+  - **Intra-cell lists**: Do NOT wrap cell lists in raw HTML `<ul><li>...</li></ul>` (which disables CommonMark inline Markdown parsing for `**bold**`, `` `code` ``, `$math$`, and `[link](url)`). Render depth-0 unordered items as `• <item>`, ordered items honoring `<ol start>` / `<li seq>` as `1. <item>`, `2. <item>`, ..., checkboxes as `☑ <item>` / `☐ <item>`, and nested `depth >= 1` items prefixed with `"&nbsp;&nbsp;" * depth` + (`◦ <item>` or `1) <item>`), joined by `<br>`.
+  - **Intra-cell code blocks**: Render `<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>` inside table cells as single-line `<pre><code class="language-<lang>">...</code></pre>` with `<br>` for newlines (preserving indentation and blank lines `<br><br>`). Because CommonMark/GFM still parses inline Markdown inside HTML spans on pipe-table rows, escape `&`, `<`, `>`, `|` (`&#124;`), `$` (`&#36;`), `\` (`&#92;`), `*` (`&#42;`), `` ` `` (`&#96;`), `~` (`&#126;`), boundary `_` (`&#95;`), and `](` (`]&#40;`). Escape unescaped `|` outside `<pre><code>` as `\|`.
+  - **Rowspan, Colspan, Blockquotes & Nested Tables**: Expand `colspan="k"` (`k > 1`) with `k - 1` trailing empty cells and track `rowspan="r"` (`r > 1`) across subsequent rows so cells never shift left. Prefix cell `<blockquote>` lines with `▎ `, convert `<latex>` line breaks to spaces (`$...$`), and preserve `<table>` blocks nested inside `<callout>`, `<blockquote>`, `<grid>/<column>`, or `<li>`.
 - **Multi-column / side-by-side images**: Convert Feishu multi-column `<grid>` / side-by-side image layouts into standard Markdown image tables (images on row 1, `:---:` centered alignment on row 2, captions on row 3):
   ```markdown
   | ![图 1：左图说明](../attachments/feishu-<token>/img1.png) | ![图 2：右图说明](../attachments/feishu-<token>/img2.png) |

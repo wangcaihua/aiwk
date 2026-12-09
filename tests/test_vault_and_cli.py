@@ -905,10 +905,14 @@ def test_cli_init_write_index_read_search_catalog_lint_media(
         assert runner.invoke(app, ["search", "-o", str(v1), "Flash"]).exit_code == 1
         assert runner.invoke(app, ["search", "-o", str(v1), "Flash", "--json"]).exit_code == 1
 
-    # outline: markdown, --auto-index, --json, missing file error
+    # outline: markdown, --auto-index, --raw, --json, missing file error
     r_out = runner.invoke(app, ["outline", "-o", str(v1), "papers/flash.md", "--auto-index"])
     assert r_out.exit_code == 0
     assert "Flash Attention" in r_out.output
+    assert not r_out.output.lstrip().startswith("# Flash Attention")
+    r_out_raw = runner.invoke(app, ["outline", "-o", str(v1), "papers/flash.md", "--raw"])
+    assert r_out_raw.exit_code == 0
+    assert r_out_raw.output.lstrip().startswith("# Flash Attention")
     r_out_json = runner.invoke(app, ["outline", "-o", str(v1), "papers/flash.md", "--json"])
     assert json.loads(r_out_json.output)["path"] == "papers/flash.md"
     assert runner.invoke(app, ["outline", "-o", str(v1), "missing.md"]).exit_code == 1

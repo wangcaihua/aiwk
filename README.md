@@ -20,6 +20,6 @@
 
 ## 文档导航
 
-- 架构与防抖算法设计：[DESIGN.md](DESIGN.md)
-- 安装、CLI 命令与 Skills 使用手册：[AIWIKI_GUIDE.md](AIWIKI_GUIDE.md)
+- 架构与防抖算法设计：[DESIGN.md](docs/DESIGN.md)
+- 安装、CLI 命令与 Skills 使用手册：[AIWIKI_GUIDE.md](docs/AIWIKI_GUIDE.md)
 - Markdown 格式规范：[skills/markdown-spec.md](skills/markdown-spec.md)

@@ -8,9 +8,6 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-from dotenv import dotenv_values
-import yaml
-
 STANDARD_TEXT_MODEL_PREFIXES = (
     "text-embedding-",
     "doubao-embedding-text",
@@ -133,6 +130,13 @@ def resolve_embed_provider(
 _resolve_embed_provider = resolve_embed_provider
 
 
+def dotenv_values(*args: Any, **kwargs: Any) -> dict[str, str | None]:
+    """Lazily delegate python-dotenv loading to avoid importing it at module load."""
+    from dotenv import dotenv_values as _dotenv_values
+
+    return _dotenv_values(*args, **kwargs)
+
+
 def _read_dotenv_layer(path: Path) -> dict[str, str]:
     try:
         if not path.is_file():
@@ -176,6 +180,8 @@ def _load_vault_yaml(vault_root: Path | str | None) -> dict[str, Any]:
     cfg_path = Path(vault_root) / ".aiwiki" / "config.yaml"
     if not cfg_path.is_file():
         return {}
+    import yaml
+
     try:
         loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         return loaded if isinstance(loaded, dict) else {}
@@ -193,12 +199,12 @@ class ProviderSettings:
     llm_provider: str = "openai"
     llm_max_tokens: int = 16384
     llm_max_retries: int = 3
-    llm_concurrency: int = 6
+    llm_concurrency: int = 16
     llm_timeout_sec: float = 60.0
     embed_model: str | None = None
     embed_provider: str = "multimodal"
     embed_dims: int = 2048
-    embed_concurrency: int = 8
+    embed_concurrency: int = 16
     embed_batch_size: int = 64
     embed_timeout_sec: float = 30.0
     embed_max_retries: int | None = None
@@ -218,9 +224,9 @@ class IndexingSettings:
     short_doc_direct_summary_chars: int = 180
     minor_edit_similarity_min: float = 0.88
     minor_edit_len_delta_max: float = 0.15
-    section_batch_max_chars: int = 10000
-    section_batch_max_items: int = 6
-    default_workers: int = 6
+    section_batch_max_chars: int = 6000
+    section_batch_max_items: int = 3
+    default_workers: int = 12
 
 
 @dataclass(frozen=True)
@@ -273,10 +279,10 @@ def _apply_provider_limits(prov: dict[str, Any], env: Mapping[str, str]) -> None
         env.get("AIWIKI_LLM_MAX_RETRIES", prov["llm_max_retries"]), 3, 0, 10
     )
     prov["llm_concurrency"] = _clamp_int(
-        env.get("AIWIKI_LLM_CONCURRENCY", prov["llm_concurrency"]), 6, 1, 32
+        env.get("AIWIKI_LLM_CONCURRENCY", prov["llm_concurrency"]), 16, 1, 32
     )
     prov["embed_concurrency"] = _clamp_int(
-        env.get("AIWIKI_EMBED_CONCURRENCY", prov["embed_concurrency"]), 8, 1, 32
+        env.get("AIWIKI_EMBED_CONCURRENCY", prov["embed_concurrency"]), 16, 1, 32
     )
     prov["embed_batch_size"] = _clamp_int(
         env.get("AIWIKI_EMBED_BATCH_SIZE", prov["embed_batch_size"]), 64, 1, 512

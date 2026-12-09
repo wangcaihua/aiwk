@@ -6,8 +6,6 @@ from pathlib import Path
 from typing import Any
 
 from aiwiki.fs_utils import is_indexable_doc_rel_path, resolve_vault_doc_path, sha256_text
-from aiwiki.indexing.pipeline import index_vault
-from aiwiki.indexing.summarizers import fallback_extractive_summary
 from aiwiki.parsing import (
     FoldUnit,
     HeadingNode,
@@ -31,6 +29,8 @@ def _resolve_unit_display_text(
     sec = cached_sections.get(unit.section_key) or cached_by_sha.get(unit.norm_sha256)
     if sec is not None and sec.summary:
         return "summary", sec.summary
+    from aiwiki.indexing.summarizers import fallback_extractive_summary
+
     return "unindexed_preview", fallback_extractive_summary(unit.raw_text, max_chars=200)
 
 
@@ -157,6 +157,8 @@ def build_document_outline(
         raise FileNotFoundError(f"Document not found: {rel_path}")
 
     if auto_index and is_indexable_doc_rel_path(rel_path):
+        from aiwiki.indexing.pipeline import index_vault
+
         index_vault(vault, paths=[rel_path])
 
     idx_cfg = Settings.load(vault).indexing

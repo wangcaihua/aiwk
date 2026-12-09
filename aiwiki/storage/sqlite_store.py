@@ -146,6 +146,54 @@ def _decode_section(r: sqlite3.Row) -> SectionRecord:
     )
 
 
+def _write_doc_in_tx(
+    conn: sqlite3.Connection,
+    doc: DocRecord,
+    sections: list[SectionRecord],
+    now: str,
+) -> None:
+    norm_path = normalize_rel_path(doc.doc_path)
+    conn.execute(
+        _DOC_UPSERT_SQL,
+        (
+            norm_path, doc.top_dir, doc.title,
+            json.dumps(doc.frontmatter, ensure_ascii=False, default=str),
+            json.dumps(doc.h2_titles, ensure_ascii=False),
+            doc.file_sha256, doc.structure_sig, int(doc.char_count),
+            doc.doc_summary, doc.embedding_blob,
+            json.dumps(doc.bm25_profile, ensure_ascii=False), doc.updated_at or now,
+            doc.embed_sig, doc.summary_sig,
+        ),
+    )
+    conn.execute("DELETE FROM section_summaries WHERE doc_path = ?", (norm_path,))
+    conn.execute("DELETE FROM section_fts WHERE doc_path = ?", (norm_path,))
+    if sections:
+        conn.executemany(
+            _SECTION_INSERT_SQL,
+            [
+                (
+                    norm_path, s.section_key, s.heading_path, int(s.level),
+                    s.anchor_norm_sha, s.anchor_norm_text, int(s.char_count),
+                    1 if s.is_summarized else 0, s.summary, s.updated_at or now,
+                    s.raw_text, s.embedding_blob,
+                )
+                for s in sections
+            ],
+        )
+        conn.executemany(
+            _SECTION_FTS_INSERT_SQL,
+            [
+                (
+                    norm_path,
+                    s.section_key,
+                    s.heading_path,
+                    _fts_tokens(f"{s.heading_path}\n{s.raw_text}\n{s.summary}"),
+                )
+                for s in sections
+            ],
+        )
+
+
 class IndexStore:
     """Persistent WAL-mode SQLite store for AIWiki L1/L2 derived index."""
 
@@ -348,48 +396,27 @@ class IndexStore:
 
     def upsert_doc(self, doc: DocRecord, sections: list[SectionRecord]) -> None:
         conn = self._require_conn()
-        norm_path = normalize_rel_path(doc.doc_path)
         now = _utc_now_iso()
         with conn:
-            conn.execute(
-                _DOC_UPSERT_SQL,
-                (
-                    norm_path, doc.top_dir, doc.title,
-                    json.dumps(doc.frontmatter, ensure_ascii=False),
-                    json.dumps(doc.h2_titles, ensure_ascii=False),
-                    doc.file_sha256, doc.structure_sig, int(doc.char_count),
-                    doc.doc_summary, doc.embedding_blob,
-                    json.dumps(doc.bm25_profile, ensure_ascii=False), doc.updated_at or now,
-                    doc.embed_sig, doc.summary_sig,
-                ),
-            )
-            conn.execute("DELETE FROM section_summaries WHERE doc_path = ?", (norm_path,))
-            conn.execute("DELETE FROM section_fts WHERE doc_path = ?", (norm_path,))
-            if sections:
-                conn.executemany(
-                    _SECTION_INSERT_SQL,
-                    [
-                        (
-                            norm_path, s.section_key, s.heading_path, int(s.level),
-                            s.anchor_norm_sha, s.anchor_norm_text, int(s.char_count),
-                            1 if s.is_summarized else 0, s.summary, s.updated_at or now,
-                            s.raw_text, s.embedding_blob,
-                        )
-                        for s in sections
-                    ],
-                )
-                conn.executemany(
-                    _SECTION_FTS_INSERT_SQL,
-                    [
-                        (
-                            norm_path,
-                            s.section_key,
-                            s.heading_path,
-                            _fts_tokens(f"{s.heading_path}\n{s.raw_text}\n{s.summary}"),
-                        )
-                        for s in sections
-                    ],
-                )
+            _write_doc_in_tx(conn, doc, sections, now)
+
+    def move_doc(
+        self,
+        old_doc_path: str,
+        doc: DocRecord,
+        sections: list[SectionRecord],
+    ) -> None:
+        """Atomically delete `old_doc_path` and upsert `doc` with `sections` in one transaction."""
+        conn = self._require_conn()
+        norm_old = normalize_rel_path(old_doc_path)
+        norm_new = normalize_rel_path(doc.doc_path)
+        now = _utc_now_iso()
+        with conn:
+            if norm_old and norm_old != norm_new:
+                conn.execute("DELETE FROM section_summaries WHERE doc_path = ?", (norm_old,))
+                conn.execute("DELETE FROM section_fts WHERE doc_path = ?", (norm_old,))
+                conn.execute("DELETE FROM doc_index WHERE doc_path = ?", (norm_old,))
+            _write_doc_in_tx(conn, doc, sections, now)
 
     def update_embeddings_batch(
         self,
@@ -426,6 +453,29 @@ class IndexStore:
                 [(blob, now, normalize_rel_path(p), sk) for p, sk, blob in updates],
             )
 
+    def list_doc_shas(self) -> dict[str, str]:
+        """Return `{doc_path: file_sha256}` for all records currently in `doc_index`."""
+        if self._conn is None:
+            return {}
+        rows = self._conn.execute("SELECT doc_path, file_sha256 FROM doc_index").fetchall()
+        return {str(r["doc_path"]): str(r["file_sha256"]) for r in rows}
+
+    def purge_orphan_sections(self) -> tuple[int, int]:
+        """Delete L2 and FTS rows whose `doc_path` is absent from `doc_index`."""
+        if self._conn is None:
+            return 0, 0
+        with self._conn:
+            cur_sec = self._conn.execute(
+                "DELETE FROM section_summaries WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
+            )
+            cur_fts = self._conn.execute(
+                "DELETE FROM section_fts WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
+            )
+        return (
+            cur_sec.rowcount if cur_sec.rowcount and cur_sec.rowcount > 0 else 0,
+            cur_fts.rowcount if cur_fts.rowcount and cur_fts.rowcount > 0 else 0,
+        )
+
     def delete_docs(self, doc_paths: list[str]) -> int:
         if self._conn is None or not doc_paths:
             return 0
@@ -437,7 +487,8 @@ class IndexStore:
             for i in range(0, len(normed), _BATCH_SIZE):
                 chunk = normed[i : i + _BATCH_SIZE]
                 ph = ",".join("?" for _ in chunk)
-                cur = self._conn.execute(f"DELETE FROM doc_index WHERE doc_path IN ({ph})", chunk)
+                self._conn.execute(f"DELETE FROM section_summaries WHERE doc_path IN ({ph})", chunk)
                 self._conn.execute(f"DELETE FROM section_fts WHERE doc_path IN ({ph})", chunk)
+                cur = self._conn.execute(f"DELETE FROM doc_index WHERE doc_path IN ({ph})", chunk)
                 deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         return deleted

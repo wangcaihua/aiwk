@@ -6,7 +6,6 @@ from typing import Any, Callable
 
 from aiwiki.errors import EmbeddingMismatchError, ProviderError
 from aiwiki.search.bm25 import score_bm25, tokenize_for_bm25
-from aiwiki.search.vectors import score_cosine_batch, score_section_cosine_batch
 from aiwiki.settings import SearchSettings, Settings
 from aiwiki.storage import DocRecord, IndexStore, SectionRecord
 
@@ -250,14 +249,22 @@ def search_l1(
     else:
         bm25_scores = {d.doc_path: 0.0 for d in docs}
 
-    sec_records = (
-        store.list_section_records(prefix=prefix)
-        if mode in ("hybrid", "semantic") or bool(fts_hits)
-        else []
-    )
-    sec_map: dict[tuple[str, str], SectionRecord] = {
-        (d_path, sec.section_key): sec for d_path, sec in sec_records
-    }
+    if mode in ("hybrid", "semantic"):
+        sec_records = store.list_section_records(prefix=prefix)
+        sec_map: dict[tuple[str, str], SectionRecord] = {
+            (d_path, sec.section_key): sec for d_path, sec in sec_records
+        }
+    elif fts_hits:
+        sec_records = []
+        sections_by_doc = store.get_sections_for_docs(list(sec_keys_by_doc.keys()))
+        sec_map = {
+            (d_path, sec_key): sec
+            for d_path, smap in sections_by_doc.items()
+            for sec_key, sec in smap.items()
+        }
+    else:
+        sec_records = []
+        sec_map = {}
 
     eff_mode = mode
     warnings: list[str] = []
@@ -266,6 +273,8 @@ def search_l1(
     sec_sem_scores: dict[tuple[str, str], float] = {}
 
     if mode in ("hybrid", "semantic"):
+        from aiwiki.search.vectors import score_cosine_batch, score_section_cosine_batch
+
         try:
             if embed_fn is None:
                 from aiwiki.providers.embeddings import embed_text
@@ -317,3 +326,59 @@ def search_l1(
         payload["degraded_mode"] = degraded_mode
         payload["warnings"] = warnings
     return payload
+
+
+def render_search_table(
+    res: dict[str, Any],
+    *,
+    mode: str,
+    prefix: str | None,
+    query: str,
+    explain: bool,
+    console: Any | None = None,
+) -> None:
+    """Render L1 search results table to a Rich console."""
+    if console is None:
+        from rich.console import Console
+
+        console = Console()
+    for warn in res.get("warnings") or []:
+        console.print(f"[yellow]警告（已降级为 keyword 检索）：{warn}[/yellow]")
+    results = res.get("results") or []
+    if not results:
+        if res.get("total_indexed", 0) == 0:
+            console.print("[yellow]当前索引为空，请先运行 `aiwiki index` 建立摘要索引。[/yellow]")
+        else:
+            console.print("[yellow]未检索到匹配文档，可尝试降低 --threshold 或换用 keyword/semantic 模式。[/yellow]")
+        return
+    from rich.table import Table
+
+    table = Table(
+        title=f"L1 文档检索 · 模式={mode}"
+        + (f" · 目录={prefix}" if prefix else "")
+        + f" · 查询：{query}"
+    )
+    table.add_column("#", justify="center", style="dim")
+    table.add_column("文档 / 路径", style="cyan")
+    table.add_column("规模", justify="right")
+    table.add_column("得分", justify="center")
+    if explain:
+        table.add_column("语义 / BM25", justify="center")
+    table.add_column("L1 全文摘要 / 命中章节")
+    for rank, item in enumerate(results, start=1):
+        loc = f"{item['title']}\n[dim]{item['path']}[/dim]"
+        row = [str(rank), loc, f"{item['char_count']:,} 字", f"{item['score']:.3f}"]
+        if explain:
+            det = item.get("score_details") or {}
+            row.append(f"{det.get('semantic_score', 0.0):.3f} / {det.get('bm25_score', 0.0):.3f}")
+        summary_cell = str(item.get("summary") or "")
+        matched = item.get("matched_sections") or []
+        if matched:
+            sec_name = str(matched[0].get("section") or "")
+            if sec_name:
+                hint = f'[dim]命中章节: --section "{sec_name}"[/dim]'
+                summary_cell = f"{summary_cell}\n{hint}" if summary_cell else hint
+        row.append(summary_cell)
+        table.add_row(*row)
+    console.print(table)
+    console.print('[dim]下一步：运行 `aiwiki outline <路径>` 或 `aiwiki read <路径> --section "<章节>"` 查看详情。[/dim]')

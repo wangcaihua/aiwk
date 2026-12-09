@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import re
 from typing import Any
 
 from aiwiki.errors import ProviderResponseError
 from aiwiki.parsing import FoldUnit, ParsedDocumentTree
-from aiwiki.providers import chat_json, chat_text_sync
-from aiwiki.settings import IndexingSettings, Settings
+from aiwiki.settings import IndexingSettings, ProviderSettings, Settings
 
 _PREFIX_RE = re.compile(r"^(?:摘要|总结|概述|summary)\s*[:：]\s*", flags=re.IGNORECASE)
+
+
+def chat_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Lazily delegate chat_json to avoid importing openai/providers at module load."""
+    from aiwiki.providers.llm import chat_json as _chat_json
+
+    return _chat_json(*args, **kwargs)
+
+
+def chat_text_sync(*args: Any, **kwargs: Any) -> str:
+    """Lazily delegate chat_text_sync to avoid importing openai/providers at module load."""
+    from aiwiki.providers.llm import chat_text_sync as _chat_text_sync
+
+    return _chat_text_sync(*args, **kwargs)
 _FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", flags=re.DOTALL)
 _TRUNCATE_MARKER = "\n...[中间内容已省略]...\n"
 
@@ -95,12 +109,29 @@ def _build_section_batches(
     return batches
 
 
+def _summarize_single_section(
+    doc_title: str,
+    unit: FoldUnit,
+    settings: Settings | None,
+) -> tuple[str, str]:
+    single_text = chat_text_sync(
+        _SECTION_SINGLE_SYSTEM_PROMPT,
+        f"文档：{doc_title}\n章节：{unit.heading_path}\n\n{_truncate_head_tail(unit.raw_text, max_chars=4000)}",
+        temperature=0.2,
+        max_tokens=320,
+        settings=settings,
+    )
+    summary = clean_one_line_summary(single_text) or fallback_extractive_summary(unit.raw_text)
+    return unit.section_key, summary
+
+
 def _summarize_section_batch(
     doc_title: str,
     batch: list[FoldUnit],
-    results: dict[str, str],
     settings: Settings | None,
-) -> None:
+    *,
+    max_workers: int = 1,
+) -> dict[str, str]:
     blocks: list[str] = [f"文档标题: {doc_title}\n"]
     for u in batch:
         sub_hint = f"\n包含子标题: {', '.join(u.subheadings)}" if u.subheadings else ""
@@ -120,26 +151,29 @@ def _summarize_section_batch(
         )
     except ProviderResponseError:
         resp = None
+
+    batch_results: dict[str, str] = {}
     raw_map = resp.get("summaries") if isinstance(resp, dict) else None
     if isinstance(raw_map, dict):
         for u in batch:
             val = raw_map.get(u.section_key)
             if isinstance(val, str) and val.strip():
-                results[u.section_key] = clean_one_line_summary(val)
+                batch_results[u.section_key] = clean_one_line_summary(val)
 
-    for u in batch:
-        if u.section_key in results:
-            continue
-        single_text = chat_text_sync(
-            _SECTION_SINGLE_SYSTEM_PROMPT,
-            f"文档：{doc_title}\n章节：{u.heading_path}\n\n{_truncate_head_tail(u.raw_text, max_chars=4000)}",
-            temperature=0.2,
-            max_tokens=320,
-            settings=settings,
-        )
-        results[u.section_key] = clean_one_line_summary(single_text) or fallback_extractive_summary(
-            u.raw_text
-        )
+    missing = [u for u in batch if u.section_key not in batch_results]
+    if missing:
+        if len(missing) > 1 and max_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as pool:
+                for key, summary in pool.map(
+                    lambda u: _summarize_single_section(doc_title, u, settings),
+                    missing,
+                ):
+                    batch_results[key] = summary
+        else:
+            for u in missing:
+                key, summary = _summarize_single_section(doc_title, u, settings)
+                batch_results[key] = summary
+    return batch_results
 
 
 def default_batch_section_summarizer(
@@ -152,14 +186,33 @@ def default_batch_section_summarizer(
     if not units:
         return {}
     cfg = settings.indexing if settings is not None else IndexingSettings()
+    llm_conc = max(
+        1,
+        settings.providers.llm_concurrency
+        if settings is not None
+        else ProviderSettings().llm_concurrency,
+    )
     batches = _build_section_batches(
         units,
         max(1, cfg.section_batch_max_items),
         max(1, cfg.section_batch_max_chars),
     )
     results: dict[str, str] = {}
-    for batch in batches:
-        _summarize_section_batch(doc_title, batch, results, settings)
+    if len(batches) <= 1 or llm_conc <= 1:
+        for batch in batches:
+            results.update(
+                _summarize_section_batch(doc_title, batch, settings, max_workers=llm_conc)
+            )
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(llm_conc, len(batches))) as pool:
+        for batch_res in pool.map(
+            lambda batch: _summarize_section_batch(
+                doc_title, batch, settings, max_workers=llm_conc
+            ),
+            batches,
+        ):
+            results.update(batch_res)
     return results
 
 

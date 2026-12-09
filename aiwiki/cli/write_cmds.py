@@ -10,16 +10,33 @@ import sys
 from typing import Any, Optional
 from urllib.parse import quote
 
-from rich.table import Table
 import typer
 
 from aiwiki.cli.common import VaultOption, console, echo_json, fail_cli
+from aiwiki.cli.completion import (
+    complete_media_bucket,
+    complete_vault_dir_path,
+    complete_vault_doc_path,
+    complete_write_doc_path,
+)
 from aiwiki.errors import AiwikiError, DocumentConflictError, VaultNotInitializedError
-from aiwiki.settings import IndexingSettings
-from aiwiki.vault import install_hooks, put_media, run_lint, scaffold, write_markdown
 
-DEFAULT_INDEX_WORKERS = IndexingSettings().default_workers
+DEFAULT_INDEX_WORKERS = 12
 media_app = typer.Typer(help="本地或远程媒体附件去重归档工具。")
+
+
+def write_markdown(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Lazily delegate write_markdown to keep CLI startup light."""
+    from aiwiki.vault import write_markdown as _write_markdown
+
+    return _write_markdown(*args, **kwargs)
+
+
+def run_lint(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Lazily delegate run_lint to keep CLI startup light."""
+    from aiwiki.vault import run_lint as _run_lint
+
+    return _run_lint(*args, **kwargs)
 
 
 def _read_write_input(file: Path | None, content: str | None) -> str:
@@ -48,60 +65,34 @@ def _parse_frontmatter_arg(frontmatter_json: str | None, title: str | None) -> d
 
 
 def _render_index_output(res: dict[str, Any], *, full: bool, dry_run: bool) -> None:
-    stats = res["stats"]
-    mode_label = "DRY-RUN" if dry_run else ("FULL" if full else "INCREMENTAL")
-    console.print(
-        f"[green]索引完成 ({mode_label}, workers={res['workers']})：[/green]"
-        f"created={len(res['created'])}, updated={len(res['updated'])}, "
-        f"deleted={len(res['deleted'])}, skipped={len(res['skipped'])}"
-    )
-    console.print(
-        f"  [dim]L2 小节：重算={stats['sections_summarized']} (红线触发={stats.get('sections_redline_vetoed', 0)}), "
-        f"精确复用={stats['sections_reused_exact']}, 微改防抖={stats['sections_reused_minor']}, "
-        f"模糊搬移复用={stats.get('sections_reused_fuzzy_move', 0)}, 短节直出={stats['sections_inline_short']} | "
-        f"L1 级联重算={stats['l1_summaries_generated']}[/dim]"
-    )
-    failed = res.get("failed") or []
-    if failed:
-        for item in failed:
-            path_label = item.get("path", "") if isinstance(item, dict) else ""
-            err_msg = item.get("error", str(item)) if isinstance(item, dict) else str(item)
-            console.print(f"[red]索引失败：{path_label}: {err_msg}[/red]")
+    from aiwiki.indexing.pipeline import render_index_output
+
+    if render_index_output(res, full=full, dry_run=dry_run, console=console):
         raise typer.Exit(code=1)
 
 
 def _render_lint_output(res: dict[str, Any]) -> None:
-    summary = res["summary"]
-    color = "green" if res["ok"] else "yellow"
-    console.print(
-        f"[{color}]Lint 完成：[/{color}]docs={summary['total_docs']}, "
-        f"errors={summary['errors']}, broken_links={summary['broken_links']}, "
-        f"missing_attachments={summary['missing_attachments']}, fixed={summary['fixed_links']}"
-    )
-    if res["issues"]:
-        table = Table(title="Lint 问题清单")
-        table.add_column("级别", justify="center")
-        table.add_column("类型", style="cyan")
-        table.add_column("路径")
-        table.add_column("说明")
-        for issue in res["issues"]:
-            table.add_row(
-                str(issue.get("severity", "")),
-                str(issue.get("code", "")),
-                str(issue.get("path", "")),
-                str(issue.get("message", "")),
-            )
-        console.print(table)
+    from aiwiki.vault.linter import render_lint_output
+
+    render_lint_output(res, console=console)
 
 
 @media_app.command("put")
 def media_put(
     output: VaultOption,
     path_or_url: str = typer.Argument(..., help="本地文件路径或 HTTP(S) URL"),
-    bucket: str = typer.Option(..., "--bucket", "-b", help="附件归档子目录名（docs/attachments/<bucket>/）"),
+    bucket: str = typer.Option(
+        ...,
+        "--bucket",
+        "-b",
+        autocompletion=complete_media_bucket,
+        help="附件归档子目录名（docs/attachments/<bucket>/）",
+    ),
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """本地化下载/归档图片或 PDF，按 SHA-256 去重并返回相对 docs/ 的路径。"""
+    from aiwiki.vault import put_media
+
     try:
         res = put_media(output, path_or_url, bucket)
     except (AiwikiError, FileNotFoundError, ValueError) as exc:
@@ -119,6 +110,8 @@ def init(
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """初始化极简 Obsidian Vault（docs/、attachments/、SQLite 摘要库、Git/.gitignore 与 Git Hooks）。"""
+    from aiwiki.vault import install_hooks, scaffold
+
     vault_path = scaffold(output)
     hook_res = None if no_hooks else install_hooks(vault_path)
     if json_out:
@@ -131,7 +124,13 @@ def init(
 
 def index(
     output: VaultOption,
-    paths: Optional[list[str]] = typer.Option(None, "--path", "-p", help="仅增量索引指定相对路径文档（可重复传入）"),
+    paths: Optional[list[str]] = typer.Option(
+        None,
+        "--path",
+        "-p",
+        autocompletion=complete_vault_doc_path,
+        help="仅增量索引指定相对路径文档（可重复传入）",
+    ),
     workers: int = typer.Option(DEFAULT_INDEX_WORKERS, "--workers", "-w", min=1, max=32, help="多文档并行更新线程数"),
     full: bool = typer.Option(False, "--full", help="强制全量重算所有小节摘要与全文摘要"),
     dry_run: bool = typer.Option(False, "--dry-run", help="仅诊断需要重算的文档与小节，不落盘"),
@@ -144,7 +143,48 @@ def index(
     try:
         if not (output / "docs").is_dir():
             raise VaultNotInitializedError(f"{output}/docs 不存在，请先运行 aiwiki init。")
-        res = index_vault(output, paths=paths or None, full=full, dry_run=dry_run, workers=workers)
+        if not quiet and not json_out and not dry_run and sys.stderr.isatty():
+            from rich.console import Console
+            from rich.progress import (
+                BarColumn,
+                MofNCompleteColumn,
+                Progress,
+                SpinnerColumn,
+                TextColumn,
+                TimeElapsedColumn,
+            )
+
+            err_console = Console(stderr=True)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=err_console,
+                transient=True,
+            ) as progress:
+                task_id = progress.add_task("索引中...", total=None)
+
+                def _on_progress(rel_path: str, done: int, total: int, status: str) -> None:
+                    mark = "✓" if status == "ok" else "✗"
+                    progress.update(
+                        task_id,
+                        total=total,
+                        completed=done,
+                        description=f"索引中 {mark} {rel_path}",
+                    )
+
+                res = index_vault(
+                    output,
+                    paths=paths or None,
+                    full=full,
+                    dry_run=dry_run,
+                    workers=workers,
+                    on_progress=_on_progress,
+                )
+        else:
+            res = index_vault(output, paths=paths or None, full=full, dry_run=dry_run, workers=workers)
     except (AiwikiError, FileNotFoundError, ValueError, TimeoutError) as exc:
         fail_cli(exc, json_out=json_out)
 
@@ -163,9 +203,25 @@ def index(
 
 def write(
     output: VaultOption,
-    target_path: Optional[str] = typer.Argument(None, help="目标文档相对 docs/ 的路径（如 papers/flashattention.md 或 triton-guide）"),
-    slug: Optional[str] = typer.Option(None, "--slug", "-s", help="目标路径或文件名（兼容脚本调用）"),
-    directory: Optional[str] = typer.Option(None, "--dir", "-d", help="可选父目录前缀（如 sources 或 papers）"),
+    target_path: Optional[str] = typer.Argument(
+        None,
+        autocompletion=complete_write_doc_path,
+        help="目标文档相对 docs/ 的路径（如 papers/flashattention.md 或 triton-guide）",
+    ),
+    slug: Optional[str] = typer.Option(
+        None,
+        "--slug",
+        "-s",
+        autocompletion=complete_write_doc_path,
+        help="目标路径或文件名（兼容脚本调用）",
+    ),
+    directory: Optional[str] = typer.Option(
+        None,
+        "--dir",
+        "-d",
+        autocompletion=complete_vault_dir_path,
+        help="可选父目录前缀（如 sources 或 papers）",
+    ),
     file: Optional[Path] = typer.Option(None, "--file", "-f", help="从本地文件读取 Markdown 内容"),
     content: Optional[str] = typer.Option(None, "--content", help="直接传入 Markdown 正文"),
     title: Optional[str] = typer.Option(None, "--title", help="写入/覆盖 frontmatter.title"),

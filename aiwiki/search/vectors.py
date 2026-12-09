@@ -4,11 +4,21 @@ from __future__ import annotations
 
 from array import array
 import math
+from typing import Any
 
-try:
-    import numpy as np
-except ImportError:
-    np = None  # type: ignore[assignment]
+_UNSET: Any = object()
+np: Any = _UNSET
+
+
+def _get_np() -> Any:
+    global np
+    if np is _UNSET:
+        try:
+            import numpy as _np
+        except ImportError:  # pragma: no cover
+            _np = None
+        np = _np
+    return np
 
 from aiwiki.errors import EmbeddingMismatchError
 from aiwiki.storage import DocRecord, SectionRecord
@@ -61,9 +71,10 @@ def _dot_normalized(
     valid_blobs: list[bytes],
     valid_arrays: list[array[float]],
 ) -> list[float]:
-    if np is not None:
-        q_np = np.frombuffer(q_blob, dtype=np.float32).astype(np.float64)
-        mat = np.vstack([np.frombuffer(b, dtype=np.float32).astype(np.float64) for b in valid_blobs])
+    np_mod = _get_np()
+    if np_mod is not None:
+        q_np = np_mod.frombuffer(q_blob, dtype=np_mod.float32).astype(np_mod.float64)
+        mat = np_mod.vstack([np_mod.frombuffer(b, dtype=np_mod.float32).astype(np_mod.float64) for b in valid_blobs])
         dots = mat @ q_np
         return [float(v) for v in dots.tolist()]
     return [float(sum(a * b for a, b in zip(q_arr, d_arr))) for d_arr in valid_arrays]

@@ -11,6 +11,7 @@ from feishu_lib.code_blocks import (
     try_format_multiline_code_in_table,
 )
 from feishu_lib.xml_inline_and_lists import (
+    extract_latex_text,
     is_block_child_in_list,
     is_checkbox_done,
     render_inline,
@@ -33,7 +34,7 @@ def render_table_paragraph_element(p_el: ET.Element, img_map: dict[str, str]) ->
         and not (p_el.text or "").strip()
         and not (sub[0].tail or "").strip()
     ):
-        expr = " ".join(ln.strip() for ln in (sub[0].text or "").splitlines() if ln.strip())
+        expr = " ".join(ln.strip() for ln in extract_latex_text(sub[0]).splitlines() if ln.strip())
         return f"${expr}$" if expr else ""
 
     multiline_code = try_format_multiline_code_in_table(p_el)
@@ -125,7 +126,8 @@ def render_table_list_element(
     is_ordered = list_el.tag == "ol"
     indent = "&nbsp;&nbsp;" * depth
     rendered_lines: list[str] = []
-    item_idx = 0
+    raw_start = (list_el.attrib.get("start") or "").strip() if is_ordered else ""
+    next_num = int(raw_start) if raw_start.isdigit() and int(raw_start) > 0 else 1
     for child in list_el:
         if child.tag == "checkbox":
             rendered_lines.extend(render_table_checkbox_element(child, img_map, depth=depth))
@@ -133,7 +135,10 @@ def render_table_list_element(
         if child.tag in ("ul", "ol"):
             rendered_lines.extend(render_table_list_element(child, img_map, depth=depth + 1))
             continue
-        item_idx += 1
+        if is_ordered:
+            raw_seq = (child.attrib.get("seq") or "").strip()
+            item_idx = int(raw_seq) if raw_seq.isdigit() and int(raw_seq) > 0 else next_num
+            next_num = item_idx + 1
         if "done" in child.attrib or "checked" in child.attrib:
             marker = "☑" if is_checkbox_done(child) else "☐"
             prefix = f"{indent}{marker} "
@@ -158,9 +163,11 @@ def _render_table_container_block(child: ET.Element, img_map: dict[str, str]) ->
         return sub_blocks
     if tag == "blockquote":
         if any(is_block_child_in_list(ch) for ch in child):
-            return [b for sub in child for b in render_table_block_element(sub, img_map)]
-        txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
-        return [txt] if txt else []
+            sub_blocks = [b for sub in child for b in render_table_block_element(sub, img_map)]
+        else:
+            txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
+            sub_blocks = [txt] if txt else []
+        return [f"▎ {b}" for b in sub_blocks if b]
     if tag == "grid":
         return [
             b for col in child if col.tag == "column"
@@ -245,20 +252,63 @@ def _iter_table_rows(table_el: ET.Element) -> list[ET.Element]:
     return rows
 
 
+def _parse_span(cell: ET.Element, *keys: str) -> int:
+    for key in keys:
+        raw = (cell.attrib.get(key) or "").strip()
+        if raw.isdigit() and int(raw) > 1:
+            return int(raw)
+    return 1
+
+
 def render_table_element(table_el: ET.Element, img_map: dict[str, str]) -> str:
     """Render a Feishu `<table>` element into a GFM Markdown pipe table."""
     rows: list[list[str]] = []
+    pending_rowspans: dict[int, int] = {}
     for tr in _iter_table_rows(table_el):
+        cell_elems = [c for c in tr if c.tag in ("td", "th")]
+        if not cell_elems:
+            continue
         cells: list[str] = []
-        for cell in tr:
-            if cell.tag not in ("td", "th"):
-                continue
+        col_idx = 0
+
+        def _advance_spanned() -> None:
+            nonlocal col_idx
+            while pending_rowspans.get(col_idx, 0) > 0:
+                cells.append("")
+                rem = pending_rowspans[col_idx] - 1
+                if rem > 0:
+                    pending_rowspans[col_idx] = rem
+                else:
+                    del pending_rowspans[col_idx]
+                col_idx += 1
+
+        for cell in cell_elems:
+            _advance_spanned()
+            colspan = _parse_span(cell, "colspan", "col_span")
+            rowspan = _parse_span(cell, "rowspan", "row_span")
             cells.append(render_table_cell(cell, img_map))
-            raw_colspan = (cell.attrib.get("colspan") or cell.attrib.get("col_span") or "").strip()
-            if raw_colspan.isdigit() and int(raw_colspan) > 1:
-                cells.extend([""] * (int(raw_colspan) - 1))
-        if cells:
-            rows.append(cells)
+            if colspan > 1:
+                cells.extend([""] * (colspan - 1))
+            if rowspan > 1:
+                for col in range(col_idx, col_idx + colspan):
+                    pending_rowspans[col] = rowspan - 1
+            col_idx += colspan
+
+        if pending_rowspans:
+            max_col = max(pending_rowspans)
+            while col_idx <= max_col:
+                if pending_rowspans.get(col_idx, 0) > 0:
+                    cells.append("")
+                    rem = pending_rowspans[col_idx] - 1
+                    if rem > 0:
+                        pending_rowspans[col_idx] = rem
+                    else:
+                        del pending_rowspans[col_idx]
+                else:
+                    cells.append("")
+                col_idx += 1
+
+        rows.append(cells)
 
     if not rows:
         return ""

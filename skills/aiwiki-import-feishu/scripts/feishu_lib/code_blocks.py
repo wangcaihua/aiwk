@@ -156,7 +156,13 @@ def format_table_code_block(code_txt: str, *, raw_lang: str = "", caption: str =
         .replace(">", "&gt;")
         .replace("|", "&#124;")
         .replace("$", "&#36;")
+        .replace("\\", "&#92;")
+        .replace("*", "&#42;")
+        .replace("`", "&#96;")
+        .replace("~", "&#126;")
+        .replace("](", "]&#40;")
     )
+    escaped = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", "&#95;", escaped)
     block_html = f'<pre><code class="language-{lang}">{escaped.replace(chr(10), "<br>")}</code></pre>'
     cap = caption.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
     if cap:

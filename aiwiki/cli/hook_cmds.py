@@ -3,26 +3,23 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import typer
-from rich.table import Table
 
 from aiwiki.cli.common import VaultOption, console, echo_json
-from aiwiki.vault import (
-    SESSION_FORMATTERS,
-    build_session_start_context,
-    diagnose_vault_hooks,
-    format_session_start_payload,
-    hooks_status,
-    install_agent_session_hook,
-    install_hooks,
-    uninstall_agent_session_hook,
-    uninstall_hooks,
-)
+from aiwiki.cli.completion import complete_agent_target, complete_session_format
 
 hooks_app = typer.Typer(
     help="管理 Git 自动触发钩子（post-commit / post-merge / post-checkout）及 Agent SessionStart 钩子。"
 )
+
+
+def build_session_start_context(*args: Any, **kwargs: Any) -> str:
+    """Lazily delegate build_session_start_context to keep CLI startup light."""
+    from aiwiki.vault import build_session_start_context as _build_session_start_context
+
+    return _build_session_start_context(*args, **kwargs)
 
 
 @hooks_app.command("install-agent")
@@ -32,11 +29,14 @@ def hooks_install_agent_cmd(
         "agy-global",
         "--target",
         "-t",
+        autocompletion=complete_agent_target,
         help="安装目标：agy-global (~/.gemini/config/hooks.json) / agy-workspace (.agents/hooks.json) / claude-global (~/.claude/settings.json) / claude-workspace",
     ),
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """一键为 Antigravity 或 Claude Code 安装 SessionStart 自动提醒钩子。"""
+    from aiwiki.vault import install_agent_session_hook
+
     try:
         res = install_agent_session_hook(output, target=target)
     except ValueError as exc:
@@ -56,11 +56,14 @@ def hooks_uninstall_agent_cmd(
         "agy-global",
         "--target",
         "-t",
+        autocompletion=complete_agent_target,
         help="卸载目标：agy-global / agy-workspace / claude-global / claude-workspace",
     ),
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """从 Antigravity 或 Claude Code 配置中移除 AIWiki SessionStart 钩子。"""
+    from aiwiki.vault import uninstall_agent_session_hook
+
     try:
         res = uninstall_agent_session_hook(target=target)
     except ValueError as exc:
@@ -82,6 +85,8 @@ def hooks_install_cmd(
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """安装 Git post-commit / post-merge / post-checkout 自动索引钩子。"""
+    from aiwiki.vault import install_hooks
+
     res = install_hooks(output)
     if json_out:
         echo_json(res)
@@ -100,6 +105,8 @@ def hooks_uninstall_cmd(
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """卸载由 AIWiki 管理的 Git 钩子片段。"""
+    from aiwiki.vault import uninstall_hooks
+
     res = uninstall_hooks(output)
     if json_out:
         echo_json(res)
@@ -117,18 +124,13 @@ def hooks_status_cmd(
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """查看当前 Vault 的 Git 自动触发钩子状态。"""
+    from aiwiki.vault import hooks_status, render_hooks_status
+
     res = hooks_status(output)
     if json_out:
         echo_json(res)
         return
-    if not res.get("is_git_repo"):
-        console.print(f"[yellow]{output} 不在 Git 仓库内。[/yellow]")
-        return
-    if res.get("custom_hooks_path"):
-        console.print(f"[dim]hooks_dir (core.hooksPath): {res['hooks_dir']}[/dim]")
-    for name, ok in (res.get("hooks") or {}).items():
-        badge = "[green]已安装[/green]" if ok else "[yellow]未安装[/yellow]"
-        console.print(f"  {name}: {badge}")
+    render_hooks_status(output, res, console=console)
 
 
 @hooks_app.command("doctor")
@@ -137,25 +139,13 @@ def hooks_doctor_cmd(
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
     """诊断 Vault、SQLite 索引、Git 钩子、解释器可用性与最近日志。"""
+    from aiwiki.vault import diagnose_vault_hooks, render_hooks_doctor
+
     res = diagnose_vault_hooks(output)
     if json_out:
         echo_json(res)
         return
-    status_badge = "[green]健康[/green]" if res["ok"] else "[yellow]存在异常[/yellow]"
-    console.print(f"AIWiki Hooks Doctor ({res['vault_root']}): {status_badge}")
-    table = Table(show_header=True, header_style="bold")
-    table.add_column("状态", width=6)
-    table.add_column("检查项", style="cyan")
-    table.add_column("详情")
-    for chk in res["checks"]:
-        badge = "[green]OK[/green]" if chk["ok"] else "[red]FAIL[/red]"
-        table.add_row(badge, str(chk["name"]), str(chk["detail"]))
-    console.print(table)
-    log_tail = res.get("log_tail") or []
-    if log_tail:
-        console.print(f"[dim]最近日志 ({res['log_path']}):[/dim]")
-        for line in log_tail:
-            console.print(f"  [dim]{line}[/dim]")
+    render_hooks_doctor(res, console=console)
 
 
 def session_start_cmd(
@@ -164,6 +154,7 @@ def session_start_cmd(
         "agy",
         "--format",
         "-f",
+        autocompletion=complete_session_format,
         help="输出契约格式：agy（Antigravity hooks.json）/ claude（Claude Code）/ plain（纯文本/AGENTS.md）",
     ),
 ) -> None:
@@ -173,6 +164,8 @@ def session_start_cmd(
             sys.stdin.read()
         except Exception:
             pass
+
+    from aiwiki.vault import SESSION_FORMATTERS, format_session_start_payload
 
     mode = fmt.strip().lower()
     if mode not in SESSION_FORMATTERS:

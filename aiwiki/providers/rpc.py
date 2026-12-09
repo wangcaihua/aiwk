@@ -8,12 +8,10 @@ from email.utils import parsedate_to_datetime
 import json
 import math
 import random
+import sys
 import threading
 import time
 from typing import Any, TypeVar
-
-import httpx
-from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, Timeout as OpenAITimeout
 
 from aiwiki.errors import ProviderError, ProviderRateLimitError, ProviderTimeoutError
 
@@ -27,8 +25,10 @@ _SEMAPHORE_CACHE: dict[tuple[str, str, int], threading.Semaphore] = {}
 _DIMS_UNSUPPORTED: set[tuple[str, str]] = set()
 
 
-def build_httpx_timeout(total_sec: float, connect_sec: float = 10.0) -> OpenAITimeout:
+def build_httpx_timeout(total_sec: float, connect_sec: float = 10.0) -> Any:
     """Build an OpenAI/httpx Timeout with bounded total and connect durations."""
+    from openai import Timeout as OpenAITimeout
+
     total = max(0.1, float(total_sec))
     connect = min(total, max(0.1, float(connect_sec)))
     return OpenAITimeout(total, connect=connect)
@@ -40,18 +40,39 @@ def get_openai_client(
     *,
     timeout_sec: float = 60.0,
     connect_timeout_sec: float = 10.0,
-    openai_cls: Any = OpenAI,
+    openai_cls: Any = None,
 ) -> Any:
     """Return a cached thread-safe OpenAI client keyed by endpoint and timeouts."""
+    if openai_cls is None:
+        from openai import OpenAI as _OpenAI
+
+        openai_cls = _OpenAI
     key = (base_url, api_key, round(timeout_sec, 3), round(connect_timeout_sec, 3))
     with _CACHE_LOCK:
         client = _CLIENT_CACHE.get(key)
         if client is None:
             timeout = build_httpx_timeout(timeout_sec, connect_timeout_sec)
+            openai_mod = sys.modules.get("openai")
+            is_real_openai = openai_mod is not None and openai_cls is getattr(openai_mod, "OpenAI", None)
             try:
-                client = openai_cls(
-                    base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0
-                )
+                if is_real_openai:
+                    import httpx
+
+                    http_client = httpx.Client(
+                        timeout=timeout,
+                        limits=httpx.Limits(max_connections=64, max_keepalive_connections=48),
+                    )
+                    client = openai_cls(
+                        base_url=base_url,
+                        api_key=api_key,
+                        timeout=timeout,
+                        max_retries=0,
+                        http_client=http_client,
+                    )
+                else:
+                    client = openai_cls(
+                        base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0
+                    )
             except TypeError:
                 client = openai_cls(base_url=base_url, api_key=api_key)
             _CLIENT_CACHE[key] = client
@@ -105,7 +126,15 @@ def clear_provider_caches() -> None:
 
 def is_timeout_exception(exc: BaseException) -> bool:
     """Return True if exc represents a network or RPC timeout."""
-    return isinstance(exc, (APITimeoutError, httpx.TimeoutException, TimeoutError))
+    if isinstance(exc, TimeoutError):
+        return True
+    openai_mod = sys.modules.get("openai")
+    if openai_mod is not None and isinstance(exc, openai_mod.APITimeoutError):
+        return True
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is not None and isinstance(exc, httpx_mod.TimeoutException):
+        return True
+    return False
 
 
 def extract_status_code(exc: BaseException) -> int | None:
@@ -126,15 +155,24 @@ def extract_status_code(exc: BaseException) -> int | None:
 
 def is_retryable_exception(exc: BaseException) -> bool:
     """Classify whether an exception is transient and safe to retry."""
-    if is_timeout_exception(exc):
+    if is_timeout_exception(exc) or isinstance(exc, ConnectionError):
         return True
-    if isinstance(exc, (APIConnectionError, httpx.TransportError, ConnectionError)):
-        return True
-    if isinstance(exc, (APIStatusError, httpx.HTTPStatusError)):
-        status = extract_status_code(exc)
-        return status is not None and (status in RETRYABLE_STATUS_CODES or status >= 500)
     if isinstance(exc, ProviderError):
         return exc.retryable
+    openai_mod = sys.modules.get("openai")
+    if openai_mod is not None:
+        if isinstance(exc, openai_mod.APIConnectionError):
+            return True
+        if isinstance(exc, openai_mod.APIStatusError):
+            status = extract_status_code(exc)
+            return status is not None and (status in RETRYABLE_STATUS_CODES or status >= 500)
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is not None:
+        if isinstance(exc, httpx_mod.HTTPStatusError):
+            status = extract_status_code(exc)
+            return status is not None and (status in RETRYABLE_STATUS_CODES or status >= 500)
+        if isinstance(exc, httpx_mod.TransportError):
+            return True
     return False
 
 
@@ -198,6 +236,17 @@ def _raise_exhausted_error(
     ) from last_exc
 
 
+def _loaded_exc_types() -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = [OSError, json.JSONDecodeError, ProviderError]
+    openai_mod = sys.modules.get("openai")
+    if openai_mod is not None:
+        types.append(openai_mod.APIError)
+    httpx_mod = sys.modules.get("httpx")
+    if httpx_mod is not None:
+        types.append(httpx_mod.HTTPError)
+    return tuple(types)
+
+
 def call_with_retry(
     fn: Callable[[], _T],
     *,
@@ -225,7 +274,7 @@ def call_with_retry(
         attempts_made = attempt + 1
         try:
             return fn()
-        except (APIError, httpx.HTTPError, OSError, json.JSONDecodeError, ProviderError) as exc:
+        except _loaded_exc_types() as exc:
             if isinstance(exc, ProviderError) and not exc.retryable:
                 raise
             if not is_retryable_exception(exc):

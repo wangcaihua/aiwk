@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
-from rich.console import Console
 import typer
 
-console = Console()
+from aiwiki.fs_utils import default_vault
 
 
-def default_vault() -> Path:
-    """Resolve default vault root: $AIWIKI_VAULT / $AIWIKI_VAULT_ROOT > upward .aiwiki/ > ./wiki_out."""
-    for env_key in ("AIWIKI_VAULT", "AIWIKI_VAULT_ROOT"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            return Path(val).expanduser()
-    cwd = Path.cwd().resolve()
-    for parent in (cwd, *cwd.parents):
-        if (parent / ".aiwiki").is_dir():
-            return parent
-    return Path("wiki_out")
+class _LazyConsole:
+    def __init__(self) -> None:
+        self._instance: Any = None
+
+    def _get(self) -> Any:
+        if self._instance is None:
+            from rich.console import Console
+
+            self._instance = Console()
+        return self._instance
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get(), name)
+
+
+console: Any = _LazyConsole()
 
 
 VaultOption = Annotated[
@@ -41,7 +44,7 @@ VaultOption = Annotated[
 
 def echo_json(data: Any) -> None:
     """Print JSON payload formatted with UTF-8 preservation."""
-    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
 def fail_cli(

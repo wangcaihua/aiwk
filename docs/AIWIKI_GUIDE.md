@@ -31,6 +31,15 @@ export AIWIKI_VAULT=~/my_vault
 ```
 > 离线测试模式：`AIWIKI_LLM_PROVIDER=echo`、`AIWIKI_EMBED_PROVIDER=hash`。
 
+开启 Shell 自动补全（纯 Shell 原生实现、零 Python 启动开销、毫秒级响应；支持子命令与 `outline` / `read` / `write` / `index -p` 从 `<vault>/docs/` 开始的路径 Tab 补全，兼容 macOS Bash 3.2+ 与 Zsh）：
+```bash
+# 持久化安装（自动写入 ~/.bashrc 或 ~/.zshrc）
+aiwiki completion install --shell bash   # 或 --shell zsh
+
+# 或仅在当前会话临时加载
+eval "$(aiwiki completion bash)"         # zsh: source <(aiwiki completion zsh)
+```
+
 ---
 
 ## 2. 快速上手：三级渐进式披露工作流
@@ -77,6 +86,7 @@ aiwiki read papers/flash-attention.md --lines 42-108
 | **健康检查** | `aiwiki lint [--fix-links] [--json]` | 检查断链、缺失附件与表格非法图片语法（`--fix-links` 自动修复唯一匹配断链） |
 | **Git 钩子** | `aiwiki hooks <install\|uninstall\|status>` | 管理 `post-commit` / `post-merge` / `post-checkout` 零侵入自动索引钩子 |
 | **会话启动注入** | `aiwiki hooks install-agent -o <vault> [-t agy-global\|claude-global]`<br>`aiwiki session-start -o <vault> [-f agy\|claude\|plain]` | 在 Agent 新会话启动（`SessionStart`）时动态注入知识库路径、馆藏标签雷达与 L1/L2/L3 命令用法 |
+| **Shell 补全** | `aiwiki completion <bash\|zsh\|install> [--shell bash\|zsh]` | 输出或安装 Bash / Zsh 自动补全脚本，支持从 `<vault>/docs/` 起始的 `<path>` 补全 |
 | **打开知识库** | `aiwiki vault` | 在 Obsidian 中直接打开 `docs/` 目录 |
 
 ---

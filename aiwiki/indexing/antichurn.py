@@ -176,25 +176,25 @@ class SectionMatcher:
             embedding_blob=reused_blob,
         )
 
-    def _pass1_inline_and_exact_same_path(self, units: list[FoldUnit]) -> list[FoldUnit]:
+    def _pass1_inline_and_exact_same_path(
+        self, units: list[FoldUnit]
+    ) -> tuple[list[FoldUnit], list[FoldUnit]]:
+        pending_inline: list[FoldUnit] = []
         pending_long: list[FoldUnit] = []
         for unit in units:
             old_sec = self._old.get(unit.section_key)
             if not unit.needs_summary:
                 self.stats.sections_inline_short += 1
-                if old_sec is not None:
-                    self._claimed.add(unit.section_key)
-                if self._has_existing_doc and (
-                    old_sec is None
-                    or not is_minor_text_edit(
-                        old_sec.anchor_norm_text,
-                        unit.norm_text,
-                        min_similarity=self._min_sim,
-                        max_len_delta=self._max_len_delta,
-                    )
+                if (
+                    old_sec is not None
+                    and unit.section_key not in self._claimed
+                    and not old_sec.is_summarized
+                    and old_sec.anchor_norm_sha == unit.norm_sha256
                 ):
-                    self.inline_substantive_changed = True
-                self.matched[unit.section_key] = self._inline_record(unit, old_sec)
+                    self._claimed.add(unit.section_key)
+                    self.matched[unit.section_key] = self._inline_record(unit, old_sec)
+                else:
+                    pending_inline.append(unit)
                 continue
 
             if (
@@ -208,7 +208,49 @@ class SectionMatcher:
                 self.matched[unit.section_key] = self._reused_record(unit, old_sec)
                 continue
             pending_long.append(unit)
-        return pending_long
+        return pending_inline, pending_long
+
+    def _pass1a_inline_exact_sha_moves(self, pending_inline: list[FoldUnit]) -> None:
+        if not pending_inline:
+            return
+        unclaimed_inline_by_sha: dict[str, list[tuple[str, SectionRecord]]] = {}
+        for old_k, old_s in self._old.items():
+            if old_k not in self._claimed and not old_s.is_summarized and old_s.anchor_norm_sha:
+                unclaimed_inline_by_sha.setdefault(old_s.anchor_norm_sha, []).append((old_k, old_s))
+
+        still_pending_inline: list[FoldUnit] = []
+        for unit in pending_inline:
+            hit = next(
+                (
+                    (ok, os_row)
+                    for ok, os_row in unclaimed_inline_by_sha.get(unit.norm_sha256, [])
+                    if ok not in self._claimed
+                ),
+                None,
+            )
+            if hit is not None:
+                matched_key, moved_sec = hit
+                self._claimed.add(matched_key)
+                self.matched[unit.section_key] = self._inline_record(unit, moved_sec)
+            else:
+                still_pending_inline.append(unit)
+
+        for unit in still_pending_inline:
+            same_old = self._old.get(unit.section_key)
+            if same_old is not None and unit.section_key not in self._claimed:
+                self._claimed.add(unit.section_key)
+                if self._has_existing_doc and not is_minor_text_edit(
+                    same_old.anchor_norm_text,
+                    unit.norm_text,
+                    min_similarity=self._min_sim,
+                    max_len_delta=self._max_len_delta,
+                ):
+                    self.inline_substantive_changed = True
+                self.matched[unit.section_key] = self._inline_record(unit, same_old)
+            else:
+                if self._has_existing_doc:
+                    self.inline_substantive_changed = True
+                self.matched[unit.section_key] = self._inline_record(unit, None)
 
     def _pass1b_exact_sha_moves(self, pending: list[FoldUnit]) -> list[FoldUnit]:
         unclaimed_by_sha: dict[str, list[tuple[str, SectionRecord]]] = {}
@@ -300,9 +342,10 @@ class SectionMatcher:
         return dirty
 
     def match(self, units: list[FoldUnit]) -> list[FoldUnit]:
-        """Run Pass 1, 1b, and 2 across units and return units requiring LLM summarization."""
-        pending = self._pass1_inline_and_exact_same_path(units)
-        still_pending = self._pass1b_exact_sha_moves(pending)
+        """Run Pass 1, 1a, 1b, and 2 across units and return units requiring LLM summarization."""
+        pending_inline, pending_long = self._pass1_inline_and_exact_same_path(units)
+        self._pass1a_inline_exact_sha_moves(pending_inline)
+        still_pending = self._pass1b_exact_sha_moves(pending_long)
         return self._pass2_minor_and_fuzzy_moves(still_pending)
 
     def deleted_keys(self) -> set[str]:

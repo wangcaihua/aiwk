@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 import re
 from typing import Any
-
-import yaml
 
 _FRONTMATTER_RE = re.compile(
     r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)"
     r"|\A---[ \t]*\r?\n---[ \t]*(?:\r?\n|\Z)",
     re.DOTALL,
 )
+
+
+def _normalize_yaml_value(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _normalize_yaml_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_yaml_value(v) for v in value]
+    return value
 
 
 def split_frontmatter_with_offset(text: str) -> tuple[dict[str, Any], str, int]:
@@ -25,10 +34,12 @@ def split_frontmatter_with_offset(text: str) -> tuple[dict[str, Any], str, int]:
     body_start_line = prefix.count("\n") + 1
     if not raw_yaml.strip():
         return {}, body, body_start_line
+    import yaml
+
     try:
         parsed = yaml.safe_load(raw_yaml)
         if isinstance(parsed, dict):
-            return parsed, body, body_start_line
+            return _normalize_yaml_value(parsed), body, body_start_line
     except yaml.YAMLError:
         pass
     return {}, text, 1
@@ -44,6 +55,8 @@ def render_frontmatter(frontmatter: dict[str, Any]) -> str:
     """Render a frontmatter dict as a YAML block with `---` delimiters."""
     if not frontmatter:
         return ""
+    import yaml
+
     dumped = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
     return f"---\n{dumped}\n---\n"
 
