@@ -1,3 +1,3 @@
-"""AI wiki 生成工具：主题/本地文档/mem0 记忆 → 大纲评审 → 样片确认 → MkDocs 站点。"""
+"""AIWiki: Agent-native progressive disclosure (L1 Catalog / L2 Outline / L3 Raw Read) over Obsidian Markdown."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

@@ -2,22 +2,21 @@
 name: aiwiki-import-feishu
 description: >
   Import Feishu / Lark documents, Drive folders, or Wiki node trees (Docx / Wiki URLs or tokens)
-  into an AIWiki Obsidian Vault under docs/sources/ as compliant Markdown. Supports single-doc
-  fast-path conversion via scripts/import_feishu.py and parallel directory/tree import (using
-  Swarm in Antigravity or parallel Subagents in other runtimes, 1 worker per document).
-  Use whenever the user asks to import, archive, or batch-ingest Feishu / Lark docs, folders,
-  or Wiki trees into AIWiki.
+  into an AIWiki Obsidian Vault as compliant Markdown. Supports single-doc fast-path conversion
+  via scripts/import_feishu.py and parallel directory/tree import (1 worker per document with
+  --no-index followed by a single aiwiki index). Use whenever the user asks to import, archive,
+  or batch-ingest Feishu / Lark docs, folders, or Wiki trees into AIWiki.
 ---
 
 # AIWiki Import Feishu / Lark Document (`aiwiki-import-feishu`)
 
-Portable, runtime-agnostic skill for importing a Feishu / Lark document (Docx or Wiki page) into an AIWiki Obsidian Vault (`docs/sources/`) as compliant Markdown.
+Portable, runtime-agnostic skill for importing a Feishu / Lark document (Docx or Wiki page) into an AIWiki Obsidian Vault (defaulting to a 1-level directory such as `docs/feishu/` or `docs/sources/`) as compliant Markdown.
 
 Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any available Feishu reader and core `aiwiki` CLI primitives.
 
 ## Bundled Assets
 
-- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, automatically crops excessive blank canvas whitespace on Feishu `<whiteboard>` preview images down to a tight 24px uniform margin, supports `--trim-whiteboards --vault <vault_root> --json` for batch-trimming existing Vault whiteboards, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, and emits compliant `prepared.md` in one shot)
+- Helper script: `scripts/import_feishu.py` (standalone CLI; fetches Feishu doc with `LARK_CLI_NO_PROXY=1`, concurrently downloads & caches/deduplicates images/whiteboards into `docs/attachments/feishu-<token>/`, automatically crops excessive blank canvas whitespace on Feishu `<whiteboard>` preview images down to a tight 24px uniform margin, supports `--trim-whiteboards --vault <vault_root> --json` for batch-trimming existing Vault whiteboards and `--reimport-vault --vault <vault_root> --workers 6 --json` for concurrently re-importing all `kind: feishu` Vault source docs while preserving non-empty `tags`/`aliases`, converts `<pre>` / `<code-block>` / multi-line `<code>` into fenced ` ```<lang>\n<code>\n``` ` blocks with normalized GFM language tags and smart language inference, preserves rich intra-table line breaks (`<br>`), lists (`• ` / `1. ` / `☑ ` with `&nbsp;&nbsp;` nesting), nested tables, and `<pre><code class="language-...">` table code blocks, and emits compliant `prepared.md` in one shot)
 - Format contract: `references/markdown-spec.md` (symlink to `skills/markdown-spec.md`)
 
 Always consult `references/markdown-spec.md` before writing if you are unsure about any frontmatter, math, multi-image table, or internal link rule.
@@ -25,7 +24,7 @@ Always consult `references/markdown-spec.md` before writing if you are unsure ab
 ## Prerequisites
 
 - Any Feishu / Lark reader capable of fetching document content, metadata, and embedded media (e.g., `lark-cli` with `--as user`, Feishu MCP/skill such as `lark-doc` / `lark-wiki` / `lark-whiteboard`, or Feishu OpenAPI).
-- AIWiki CLI (`aiwiki`) or MCP (`wiki_*`) pointing at the target Vault.
+- AIWiki CLI (`aiwiki`) pointing at the target Vault.
 
 ---
 
@@ -39,17 +38,18 @@ python scripts/import_feishu.py <feishu-url-or-token> \
   --json
 ```
 
-To batch-crop excessive whitespace on existing whiteboard images already archived in a Vault (updating `-[0-9a-f]{8}` SHA-256 filenames and relative Markdown links in place):
+To batch-crop excessive whitespace on existing whiteboard images already archived in a Vault (updating `-[0-9a-f]{8}` SHA-256 filenames and relative Markdown links in place), or to concurrently re-import all existing `kind: feishu` documents under `docs/sources/` (hitting local attachment caches and preserving non-empty frontmatter `tags` / `aliases`):
 
 ```bash
 python scripts/import_feishu.py --trim-whiteboards --vault <vault_root> --json
+python scripts/import_feishu.py --reimport-vault --vault <vault_root> --workers 6 --json
 ```
 
-Then optionally search existing `wiki/` pages to add relevant cross-links, write to the Vault, and validate:
+Then optionally search existing Vault pages to add relevant cross-links, write to the Vault (which auto-updates L1/L2 summaries and `docs/catalog.md`), and validate:
 
 ```bash
-aiwiki search "<title-or-key-concepts>" --scope wiki --json
-aiwiki write --zone sources --slug <slug-from-json> --file <prepared_md_path> --json
+aiwiki search "<title-or-key-concepts>" --json
+aiwiki write sources/<slug-from-json>.md --file <prepared_md_path> --json
 aiwiki lint --json
 ```
 
@@ -72,17 +72,17 @@ Choose the parallelization primitive supported by your Agent runtime:
   - Each worker runs:
     ```bash
     python scripts/import_feishu.py <doc_url_or_token> --vault <vault_root> --slug <assigned_slug> --json
-    aiwiki write --zone sources --slug <assigned_slug> --file <prepared_md_path> --no-sync --json
+    aiwiki write sources/<assigned_slug>.md --file <prepared_md_path> --no-index --json
     ```
-  - **Important**: Pass `--no-sync` on parallel worker writes so workers never contend on `aiwiki-daemon`'s embedding lock; all files land atomically in `docs/sources/`.
+  - **Important**: Pass `--no-index` on parallel worker writes so workers write raw Markdown files concurrently without contending on SQLite / `catalog.md`.
 - **Other Agent Runtimes without Swarm (Claude Code, Codex, Cursor, OpenCode, etc.)**:
-  - Launch parallel **Subagents** (`Agent` / `invoke_subagent` / parallel tool calls), **1 subagent per document**, executing the exact same `import_feishu.py` + `aiwiki write --no-sync` commands with its assigned unique `--slug`.
-- **Single-Agent Fallback**: If neither Swarm nor Subagents are available, loop sequentially with `--no-sync`.
+  - Launch parallel **Subagents** (`Agent` / `invoke_subagent` / parallel tool calls), **1 subagent per document**, executing the exact same `import_feishu.py` + `aiwiki write --no-index` commands with its assigned unique slug.
+- **Single-Agent Fallback**: If neither Swarm nor Subagents are available, loop sequentially with `--no-index`.
 
-### 3. Single Batch Sync & Lint (Coordinator)
-After all workers/subagents complete, run **one** batch incremental sync (leveraging concurrent embeddings) and **one** validation pass:
+### 3. Single Batch Index & Lint (Coordinator)
+After all workers/subagents complete, run **one** batch incremental index (generating L2/L1 summaries, L1 hybrid vectors/BM25, and `docs/catalog.md`) and **one** validation pass:
 ```bash
-aiwiki sync --json
+aiwiki index --json
 aiwiki lint --json
 ```
 
@@ -116,7 +116,12 @@ aiwiki media put <local-image-path> --bucket feishu-<token> --json
 ### Step 3: Normalize Layout to `references/markdown-spec.md`
 
 - **Headings**: Ensure a single `# H1` matching frontmatter `title`, followed by logical `## H2` sections for clean chunk alignment and `aiwiki read --section` support.
-- **Code blocks**: All code blocks (`<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>`, including those nested inside callouts, blockquotes, columns, or list items) MUST use fenced Markdown code blocks (` ```<lang>\n<code>\n``` `, or ` ````<lang> ` if the code itself contains triple backticks) with normalized lowercase GFM language tags (e.g., `cpp`, `cuda`, `python`, `ptx`, `bash`, or fallback `text`). Never emit multi-line single-backtick code spans, trailing double spaces (`  \n`) inside code, or inline `**bold**` / `*italic*` markers inside code.
+- **Code blocks**: All standalone code blocks (`<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>`, including those nested inside callouts, blockquotes, columns, or list items) MUST use fenced Markdown code blocks (` ```<lang>\n<code>\n``` `, or ` ````<lang> ` if the code itself contains triple backticks) with normalized lowercase GFM language tags (e.g., `cpp`, `cuda`, `python`, `ptx`, `bash`, or fallback `text`). Never emit multi-line single-backtick code spans, trailing double spaces (`  \n`) inside code, or inline `**bold**` / `*italic*` markers inside code.
+- **Rich GFM tables (intra-cell line breaks, lists, code blocks & nested tables)**:
+  - **Line breaks & multiple blocks**: Join multiple paragraphs/blocks and `<br/>` inside `<td>`/`<th>` with `<br>` on a single physical table row line (no double spaces before `<br>`, zero raw `\n` inside cells).
+  - **Intra-cell lists**: Do NOT wrap cell lists in raw HTML `<ul><li>...</li></ul>` (which disables CommonMark inline Markdown parsing for `**bold**`, `` `code` ``, `$math$`, and `[link](url)`). Render depth-0 unordered items as `• <item>`, ordered items as `1. <item>`, `2. <item>`, ..., checkboxes as `☑ <item>` / `☐ <item>`, and nested `depth >= 1` items prefixed with `"&nbsp;&nbsp;" * depth` + (`◦ <item>` or `1) <item>`), joined by `<br>`.
+  - **Intra-cell code blocks**: Render `<pre>`, `<code-block>`, and multi-line `<p><code>...</code></p>` inside table cells as single-line `<pre><code class="language-<lang>">...</code></pre>` with `<br>` for newlines (preserving 4-space indentation and blank lines `<br><br>`), HTML-escaping `&`, `<`, `>`, escaping `|` as `&#124;` (so GFM pipe splitters never split on `|` and code displays clean `|` without `\|`), and escaping `$` as `&#36;` (so math parsers never corrupt `$1` / `$PATH`). Escape unescaped `|` outside `<pre><code>` as `\|`.
+  - **Colspan & nested tables**: Expand `colspan="k"` (`k > 1`) with `k - 1` trailing empty cells using `max(len(row))` across `<thead>`/`<tbody>`/`<tfoot>`/direct `<tr>` rows so data columns are never truncated, and preserve `<table>` blocks nested inside `<callout>`, `<blockquote>`, `<grid>/<column>`, or `<li>`.
 - **Multi-column / side-by-side images**: Convert Feishu multi-column `<grid>` / side-by-side image layouts into standard Markdown image tables (images on row 1, `:---:` centered alignment on row 2, captions on row 3):
   ```markdown
   | ![图 1：左图说明](../attachments/feishu-<token>/img1.png) | ![图 2：右图说明](../attachments/feishu-<token>/img2.png) |
@@ -127,38 +132,35 @@ aiwiki media put <local-image-path> --bucket feishu-<token> --json
 - **Math equations (Obsidian + MkDocs compatible)**:
   - Inline math: tight delimiters `$...$` with no leading/trailing spaces inside `$`.
   - Display math: `$$` on standalone opening and closing lines immediately adjacent to surrounding text.
-- **Cross-links**: If the document references another Feishu doc or concept already in the Vault, check first:
+- **Cross-links**: If the document references another doc already in the Vault, check first:
   ```bash
-  aiwiki search "<title-or-concept>" --scope all --json
+  aiwiki search "<title-or-concept>" --json
   ```
-  Link matching Vault pages using standard relative Markdown paths (e.g., `[Title](../sources/feishu-xxx.md)` or `[Concept](../wiki/entities/<slug>.md)`). Never use absolute paths or `[[wikilink]]` in `sources/`.
+  Link matching Vault pages using standard relative Markdown paths (e.g., `[Title](./feishu-xxx.md)`).
 
 ### Step 4: Write to Vault
 
-Prepare the complete Markdown file with required frontmatter:
+Prepare the complete Markdown file with lean frontmatter:
 
 ```yaml
 ---
 title: <Document Title>
-zone: sources
-kind: feishu
 aliases: []
 tags: [<lowercase-kebab-case-tags>]
 source_url: <feishu-url>
 feishu_doc_token: <doc-token>
 skill: aiwiki-import-feishu
-status: active
 updated_at: <YYYY-MM-DD>
 ---
 ```
 
-Write through the standardized CLI primitive (auto-normalizes math, validates format, and triggers incremental sync):
+Write through the standardized CLI primitive (auto-normalizes math, validates table syntax, and updates L1/L2 summaries + `docs/catalog.md`):
 
 ```bash
-aiwiki write --zone sources --slug feishu-<slug> --file <prepared.md> --json
+aiwiki write sources/feishu-<slug>.md --file <prepared.md> --json
 ```
 
-### Step 5: Verify & Cross-Link
+### Step 5: Verify
 
 Run deterministic validation and confirm **0 errors**:
 
@@ -166,8 +168,4 @@ Run deterministic validation and confirm **0 errors**:
 aiwiki lint --json
 ```
 
-- Fix any broken links, missing attachments, invalid image-table syntax, or frontmatter errors and re-run `aiwiki write` + `aiwiki lint --json` until passing.
-- Optionally search existing knowledge pages to identify `wiki/` pages that should connect to this imported source:
-  ```bash
-  aiwiki search "<key concepts>" --scope wiki --json
-  ```
+- Fix any broken links, missing attachments, or invalid image-table syntax and re-run `aiwiki write` + `aiwiki lint --json` until passing.

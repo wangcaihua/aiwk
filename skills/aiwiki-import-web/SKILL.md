@@ -2,16 +2,16 @@
 name: aiwiki-import-web
 description: >
   Clip, clean, distill, and import a web article, blog post, or documentation page URL
-  into an AIWiki Obsidian Vault under docs/sources/ as compliant Markdown. Fetches main
-  content, localizes informative diagrams via aiwiki media put, normalizes structure and
-  LaTeX math per markdown-spec.md, writes via aiwiki write --zone sources, and validates
-  0 errors with aiwiki lint. Use whenever the user asks to import, clip, save, or archive
-  a web page or blog URL into AIWiki.
+  into an AIWiki Obsidian Vault as compliant Markdown. Fetches main content, localizes
+  informative diagrams via aiwiki media put, normalizes structure and LaTeX math per
+  markdown-spec.md, writes via aiwiki write, and validates 0 errors with aiwiki lint.
+  Use whenever the user asks to import, clip, save, or archive a web page or blog URL
+  into AIWiki.
 ---
 
 # AIWiki Import Web Page (`aiwiki-import-web`)
 
-Portable, runtime-agnostic skill for clipping, cleaning, distilling, and importing a web article, technical blog post, or documentation page into an AIWiki Obsidian Vault (`docs/sources/`).
+Portable, runtime-agnostic skill for clipping, cleaning, distilling, and importing a web article, technical blog post, or documentation page into an AIWiki Obsidian Vault (e.g. `docs/web/` or `docs/sources/`).
 
 Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any web fetcher and core `aiwiki` CLI primitives.
 
@@ -24,7 +24,7 @@ Always consult `references/markdown-spec.md` before writing if you are unsure ab
 ## Prerequisites
 
 - Any web fetcher / reader capable of extracting clean article HTML or Markdown from a URL.
-- AIWiki CLI (`aiwiki`) or MCP (`wiki_*`) pointing at the target Vault.
+- AIWiki CLI (`aiwiki`) pointing at the target Vault.
 
 ---
 
@@ -58,32 +58,29 @@ aiwiki media put <image-url-or-local-path> --bucket web-<slug> --json
   - Keep external reference hyperlinks intact.
   - Check whether key concepts are already covered in the Vault:
     ```bash
-    aiwiki search "<term>" --scope wiki --json
+    aiwiki search "<term>" --json
     ```
-    Add standard relative Markdown links `[Concept](../wiki/entities/<slug>.md)` or `[Topic](../wiki/topics/<slug>.md)` where helpful. Never use absolute paths or `[[wikilink]]` in `sources/`.
+    Add standard relative Markdown links `[Related Doc](../papers/<slug>.md)` where helpful.
 
 ### Step 4: Write to Vault
 
-Prepare the complete Markdown file with required frontmatter:
+Prepare the complete Markdown file with lean frontmatter:
 
 ```yaml
 ---
 title: <Article Title>
-zone: sources
-kind: web
 aliases: []
 tags: [<lowercase-kebab-case-tags>]
 source_url: <canonical-url>
 skill: aiwiki-import-web
-status: active
 updated_at: <YYYY-MM-DD>
 ---
 ```
 
-Write through the standardized CLI primitive (auto-normalizes math, validates format, and triggers incremental sync):
+Write through the standardized CLI primitive (auto-normalizes math, validates table syntax, and updates L1/L2 summaries + `docs/catalog.md`):
 
 ```bash
-aiwiki write --zone sources --slug web-<slug> --file <prepared.md> --json
+aiwiki write web/web-<slug>.md --file <prepared.md> --json
 ```
 
 ### Step 5: Verify

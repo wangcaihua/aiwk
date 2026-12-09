@@ -427,3 +427,218 @@ def test_import_feishu_doc_auto_trims_whiteboard_on_download(
         assert abs(im.height - (256 + 48)) <= 2
     expected_sha8 = hashlib.sha256(archived_path.read_bytes()).hexdigest()[:8]
     assert archived_path.stem.endswith(f"-{expected_sha8}")
+
+
+def test_table_cells_preserve_multi_paragraph_and_br_line_breaks() -> None:
+    mod = _load_module()
+    xml = (
+        "<title>Table Line Breaks</title>"
+        "<table>"
+        "<thead><tr><th><p>适合</p></th><th><p>不适合</p></th></tr></thead>"
+        "<tbody><tr>"
+        "<td><p>line1</p><p>line2</p><p>第一行<br/>第二行</p></td>"
+        "<td><p><latex>T_{\\mathrm{lookup}} + T_{\\mathrm{transfer}}</latex></p><p>普通说明 A | B</p></td>"
+        "</tr></tbody>"
+        "</table>"
+    )
+    _, md = mod.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnTblBr01",
+        source_url="https://feishu.cn/docx/doxcnTblBr01",
+        img_map={},
+    )
+    assert "| 适合 | 不适合 |" in md
+    assert (
+        "| line1<br>line2<br>第一行<br>第二行 | "
+        "$T_{\\mathrm{lookup}} + T_{\\mathrm{transfer}}$<br>普通说明 A \\| B |"
+    ) in md
+    assert "  <br>" not in md
+
+
+def test_table_cells_preserve_unordered_ordered_nested_and_checkbox_lists() -> None:
+    mod = _load_module()
+    xml = (
+        "<title>Table Rich Lists</title>"
+        "<table>"
+        "<tr><th>特性列表</th><th>执行步骤</th><th>检查项</th></tr>"
+        "<tr>"
+        "<td>"
+        "<ul>"
+        "<li><p><b>Paged KV</b>：按 <code>Block</code> 管理，开销 <latex>O(1)</latex></p>"
+        "<ul><li><p>支持 <code>RadixTree</code> 复用</p></li><li><p>减少碎片</p></li></ul>"
+        "</li>"
+        "<li><p>动态扩缩容</p></li>"
+        "</ul>"
+        "</td>"
+        "<td>"
+        "<ol>"
+        "<li><p>初始化 descriptor</p><ol><li><p>校验对齐</p></li></ol></li>"
+        "<li><p>提交异步 TMA</p></li>"
+        "</ol>"
+        "</td>"
+        "<td>"
+        '<checkbox done="true"><p>已完成 <b>FP8</b> 验证</p></checkbox>'
+        '<checkbox done="false"><p>待补充 <code>NVFP4</code> 基准</p></checkbox>'
+        "</td>"
+        "</tr>"
+        "</table>"
+    )
+    _, md = mod.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnTblList02",
+        source_url="https://feishu.cn/docx/doxcnTblList02",
+        img_map={},
+    )
+    expected_ul = (
+        "• **Paged KV**：按 `Block` 管理，开销 $O(1)$"
+        "<br>&nbsp;&nbsp;◦ 支持 `RadixTree` 复用"
+        "<br>&nbsp;&nbsp;◦ 减少碎片"
+        "<br>• 动态扩缩容"
+    )
+    expected_ol = (
+        "1. 初始化 descriptor"
+        "<br>&nbsp;&nbsp;1) 校验对齐"
+        "<br>2. 提交异步 TMA"
+    )
+    expected_cb = "☑ 已完成 **FP8** 验证<br>☐ 待补充 `NVFP4` 基准"
+    assert f"| {expected_ul} | {expected_ol} | {expected_cb} |" in md
+    assert "<ul>" not in md
+    assert "<li>" not in md
+
+
+def test_table_cells_preserve_pre_and_multiline_code_blocks_with_escaping() -> None:
+    mod = _load_module()
+    xml = (
+        "<title>Table Code Blocks</title>"
+        "<table>"
+        "<thead><tr><th><p>C++ 示例</p></th><th><p>Shell / 多行段落代码</p></th></tr></thead>"
+        "<tbody><tr>"
+        "<td>"
+        '<pre lang="C++"><code>int x = a || b &amp;&amp; c &lt; d;<br/>    return x;</code></pre>'
+        "<p>返回值说明</p>"
+        "</td>"
+        "<td>"
+        "<p><code>export PATH=$HOME/bin:$PATH<br/><br/>    nsys profile --stats=true python run.py | tee log.txt</code></p>"
+        "</td>"
+        "</tr></tbody>"
+        "</table>"
+    )
+    _, md = mod.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnTblCode03",
+        source_url="https://feishu.cn/docx/doxcnTblCode03",
+        img_map={},
+    )
+
+    expected_cpp = (
+        '<pre><code class="language-cpp">'
+        "int x = a &#124;&#124; b &amp;&amp; c &lt; d;<br>    return x;"
+        "</code></pre><br>返回值说明"
+    )
+    expected_sh = (
+        '<pre><code class="language-bash">'
+        "export PATH=&#36;HOME/bin:&#36;PATH<br><br>    nsys profile --stats=true python run.py &#124; tee log.txt"
+        "</code></pre>"
+    )
+    expected_row = f"| {expected_cpp} | {expected_sh} |"
+    assert expected_row in md
+    # Ensure the entire rendered table row lives on a single physical line with uncorrupted pipes
+    matching_lines = [ln for ln in md.splitlines() if "language-cpp" in ln]
+    assert len(matching_lines) == 1
+    assert "\\|" not in matching_lines[0]
+
+
+def test_table_nested_in_callout_and_colspan_header_does_not_truncate_columns() -> None:
+    mod = _load_module()
+    xml = (
+        "<title>Nested &amp; Colspan Table</title>"
+        '<callout emoji="📌">'
+        "<p>并行度对比如下：</p>"
+        "<table>"
+        '<thead><tr><th colspan="2"><p>资源配置</p></th><th><p>结论</p></th></tr></thead>'
+        "<tbody><tr><td><p>Prefill</p></td><td><p>TP4</p></td><td><p>计算密集</p></td></tr></tbody>"
+        "</table>"
+        "</callout>"
+    )
+    _, md = mod.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnTblNest04",
+        source_url="https://feishu.cn/docx/doxcnTblNest04",
+        img_map={},
+    )
+    assert (
+        "> [!NOTE] 📌\n"
+        "> 并行度对比如下：\n"
+        "> | 资源配置 |  | 结论 |\n"
+        "> | --- | --- | --- |\n"
+        "> | Prefill | TP4 | 计算密集 |"
+    ) in md
+
+
+def test_reimport_vault_feishu_docs_preserves_tags_aliases_and_skips_non_feishu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    mod = _load_module()
+    vault = tmp_path / "vault"
+    sources_dir = vault / "docs" / "sources"
+    sources_dir.mkdir(parents=True)
+
+    (sources_dir / "feishu-alpha.md").write_text(
+        "---\n"
+        "title: Alpha Old\n"
+        "zone: sources\n"
+        "kind: feishu\n"
+        "aliases:\n"
+        "  - Alpha Alias\n"
+        "tags:\n"
+        "  - llm-infra\n"
+        "  - kv-cache\n"
+        "source_url: https://bytedance.larkoffice.com/docx/doxcnAlpha01\n"
+        "feishu_doc_token: doxcnAlpha01\n"
+        "status: active\n"
+        "updated_at: '2026-12-07'\n"
+        "---\n\n"
+        "# Alpha Old\n\n"
+        "| A | B |\n| --- | --- |\n| line1 line2 | old |\n",
+        encoding="utf-8",
+    )
+    (sources_dir / "paper-unrelated.md").write_text(
+        "---\ntitle: Paper\nzone: sources\nkind: paper\nstatus: active\nupdated_at: '2026-12-07'\n---\n\n# Paper\n",
+        encoding="utf-8",
+    )
+
+    def fake_run_lark_json(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        assert args[1] == "+fetch"
+        return {
+            "ok": True,
+            "data": {
+                "document": {
+                    "document_id": "doxcnAlpha01",
+                    "content": (
+                        "<title>Alpha New</title>"
+                        "<table><tr><th>A</th><th>B</th></tr>"
+                        "<tr><td><p>line1</p><p>line2</p></td><td><p>new</p></td></tr></table>"
+                    ),
+                }
+            },
+        }
+
+    monkeypatch.setattr(mod, "_run_lark_json", fake_run_lark_json)
+
+    rc = mod.main(["--reimport-vault", "--vault", str(vault), "--workers", "2", "--json"])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["reimported_count"] == 1
+    assert summary["docs_with_tables"] == ["feishu-alpha"]
+    assert summary["changed_docs"] == ["feishu-alpha"]
+    assert summary["documents"][0]["table_count"] == 1
+    assert summary["documents"][0]["slug"] == "feishu-alpha"
+
+    updated = (sources_dir / "feishu-alpha.md").read_text(encoding="utf-8")
+    assert "Alpha Alias" in updated
+    assert "llm-infra" in updated
+    assert "kv-cache" in updated
+    assert "| line1<br>line2 | new |" in updated
+    assert (sources_dir / "paper-unrelated.md").read_text(encoding="utf-8").endswith("# Paper\n")

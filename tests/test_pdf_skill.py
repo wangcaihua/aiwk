@@ -333,18 +333,22 @@ def test_parse_pdf_keep_appendix_and_no_vault(
 # ---------------------------------------------------------------------------
 
 EXPECTED_SKILLS = (
+    "aiwiki-read",
     "aiwiki-import-pdf",
     "aiwiki-import-feishu",
     "aiwiki-import-web",
-    "aiwiki-import-mem0",
     "aiwiki-export-feishu",
-    "aiwiki-export-video",
 )
 
 REMOVED_CLI_COMMANDS = (
     "aiwiki import",
     "aiwiki export",
     "aiwiki parse-pdf",
+    "aiwiki daemon",
+    "aiwiki fuse",
+    "aiwiki weave",
+    "aiwiki sync",
+    "aiwiki video",
 )
 
 
@@ -375,12 +379,12 @@ def test_root_references_and_specs_directories_removed() -> None:
     assert not (REPO_ROOT / "specs").exists()
 
 
-def test_all_six_skills_structure_frontmatter_and_symlinks() -> None:
+def test_all_skills_structure_frontmatter_and_symlinks() -> None:
     skills_root = REPO_ROOT / "skills"
     markdown_spec = (skills_root / "markdown-spec.md").resolve()
-    video_spec = (skills_root / "aiwiki-export-video" / "references" / "video-script-spec.md").resolve()
     assert markdown_spec.is_file()
-    assert video_spec.is_file()
+    assert not (skills_root / "aiwiki-export-video").exists()
+    assert not (skills_root / "aiwiki-import-mem0").exists()
 
     for skill_name in EXPECTED_SKILLS:
         skill_dir = skills_root / skill_name
@@ -399,9 +403,6 @@ def test_all_six_skills_structure_frontmatter_and_symlinks() -> None:
         assert spec_link.is_file(), f"Broken symlink: {spec_link}"
         assert spec_link.resolve() == markdown_spec
 
-    assert not video_spec.is_symlink()
-    assert video_spec.is_file()
-
 
 def test_skills_do_not_reference_removed_cli_commands() -> None:
     skills_root = REPO_ROOT / "skills"
@@ -412,12 +413,3 @@ def test_skills_do_not_reference_removed_cli_commands() -> None:
             assert re.search(pattern, skill_md) is None, (
                 f"{skill_name}/SKILL.md must not reference removed command `{removed_cmd}`"
             )
-
-    video_skill_md = (skills_root / "aiwiki-export-video" / "SKILL.md").read_text(encoding="utf-8")
-    for expected_video_cmd in (
-        "aiwiki video lint",
-        "aiwiki video compile",
-        "aiwiki video preview",
-        "aiwiki video render",
-    ):
-        assert expected_video_cmd in video_skill_md

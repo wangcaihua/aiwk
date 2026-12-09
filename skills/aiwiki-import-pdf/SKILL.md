@@ -2,19 +2,20 @@
 name: aiwiki-import-pdf
 description: >
   Deeply read, understand, and distill academic or technical PDF papers (local files or
-  HTTP/arXiv URLs) into structured, undergraduate-friendly Chinese AIWiki notes under
-  docs/sources/. Strips references/appendices deterministically to save context tokens,
-  archives the original PDF and key figures locally, enforces the 4-section deep-reading
-  structure (摘要 / 方法 / 实验 / 讨论) and AIWiki Markdown spec, writes via aiwiki write,
-  and validates 0 errors with aiwiki lint. Use whenever the user asks to import, read,
-  summarize, or distill a PDF paper, technical report, or arXiv link into AIWiki.
+  HTTP/arXiv URLs) into structured, undergraduate-friendly Chinese Markdown notes in an
+  AIWiki Obsidian Vault (defaulting to docs/papers/ or docs/sources/). Strips references
+  and appendices deterministically to save context tokens, archives the original PDF and
+  key figures locally, enforces the 4-section deep-reading structure (摘要 / 方法 / 实验 / 讨论)
+  and AIWiki Markdown spec, writes via aiwiki write, and validates 0 errors with aiwiki lint.
+  Use whenever the user asks to import, read, summarize, or distill a PDF paper, technical
+  report, or arXiv link into AIWiki.
 ---
 
 # AIWiki Import PDF (`aiwiki-import-pdf`)
 
-Portable, runtime-agnostic skill for turning an academic or technical PDF paper (local path or HTTP(S)/arXiv URL) into a deeply understood, cleanly structured Chinese note in an AIWiki Obsidian Vault (`docs/sources/`).
+Portable, runtime-agnostic skill for turning an academic or technical PDF paper (local path or HTTP(S)/arXiv URL) into a deeply understood, cleanly structured Chinese note in an AIWiki Obsidian Vault (e.g. `docs/papers/` or `docs/sources/`).
 
-Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) with zero daemon dependency during parsing.
+Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) with zero daemon dependency.
 
 ## Bundled Assets
 
@@ -94,18 +95,15 @@ What this script does deterministically before you spend any LLM tokens:
 
 ### Step 4: Enforce AIWiki Markdown Spec (`references/markdown-spec.md`)
 
-1. **Frontmatter（必填字段与固定值）**：
+1. **Frontmatter（简洁元数据）**：
    ```yaml
    ---
    title: <PDF 文档原标题，优先采用 manifest.json 中的 title 或论文首页真实标题>
-   zone: sources
-   kind: paper
    aliases: [<简称或缩写>, <可选中文译名>]
    tags: [<lowercase-kebab-case-tags>]
    source_url: <原始 arXiv 或网页链接，本地文件无 URL 时可省略>
    pdf_path: ../attachments/paper-<slug>/<archived-filename>.pdf
    skill: aiwiki-import-pdf
-   status: active
    updated_at: <YYYY-MM-DD>
    ---
    ```
@@ -135,17 +133,16 @@ What this script does deterministically before you spend any LLM tokens:
 
 ### Step 5: Write to Vault & Validate (0 Errors)
 
-1. 将整理好的完整 Markdown 写入临时文件（例如 `<vault_root>/.aiwiki/tmp/paper-<semantic-slug>/note.md`），然后通过 CLI 写入 Vault（确保 `--slug` 为基于论文标题生成的语义化 slug，如 `paper-context-language-models`，绝不使用 `paper-2609-37725` 这类无意义编号）：
+1. 将整理好的完整 Markdown 写入临时文件（例如 `<vault_root>/.aiwiki/tmp/paper-<semantic-slug>/note.md`），然后通过 CLI 写入 Vault（默认放在一级子目录如 `papers/` 或 `sources/` 下，使 `../attachments/` 相对路径直接生效；会自动增量更新 L1/L2 摘要与 `docs/catalog.md`）：
    ```bash
-   aiwiki write --zone sources --slug paper-<semantic-slug> --file <prepared.md> --json
+   aiwiki write papers/paper-<semantic-slug>.md --file <prepared.md> --json
    ```
 2. 执行确定性校验，确认 **0 Error**：
    ```bash
    aiwiki lint --json
    ```
-   若存在任何 lint 错误（缺失必填 frontmatter、断链、缺失附件、非法图片表格语法、重复标题/别名），立即修复并重新 `aiwiki write` + `aiwiki lint --json` 直至通过。
-3. （可选）检索相关知识库页面，建立知识图谱关联：
+   若存在任何 lint 错误（断链、缺失附件、非法图片表格语法），立即修复并重新 `aiwiki write` + `aiwiki lint --json` 直至通过。
+3. （可选）检索知识库已有文档（L1 摘要检索），按需用相对路径链接串联相关笔记：
    ```bash
-   aiwiki search "<论文主题或核心方法>" --scope wiki --json
+   aiwiki search "<论文主题或核心方法>" --json
    ```
-   若存在相关 `wiki/topics/` 或 `wiki/entities/` 页面，可在笔记合适位置用相对路径链接 `[主题名](../wiki/topics/<slug>.md)` 串联。

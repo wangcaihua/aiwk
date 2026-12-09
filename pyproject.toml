@@ -4,30 +4,24 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiwiki"
-version = "0.1.0"
-description = "Agent-Native local Obsidian Wiki, smart consistency engine, and hybrid RAG"
+version = "0.2.0"
+description = "Progressive-disclosure local Obsidian knowledge base (L1 catalog + hybrid search, L2 section outline, L3 raw read)"
 requires-python = ">=3.11"
 dependencies = [
     "typer",
     "rich",
     "pyyaml",
     "python-dotenv",
-    "qdrant-client",
-    "fastembed",
     "jieba",
     "openai",
-    "mcp",
 ]
 
 [project.optional-dependencies]
-watch = ["watchdog"]
-docs = ["mkdocs", "mkdocs-material"]
 pdf = ["pymupdf", "pymupdf4llm"]
 dev = ["pytest", "pytest-cov"]
 
 [project.scripts]
 aiwiki = "aiwiki.cli:app"
-aiwiki-mcp = "aiwiki.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["aiwiki"]

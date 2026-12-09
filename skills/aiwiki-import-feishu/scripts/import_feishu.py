@@ -366,6 +366,7 @@ _BLOCK_ELEMENT_TAGS = frozenset(
         "blockquote",
         "ul",
         "ol",
+        "checkbox",
         "table",
         "grid",
         "img",
@@ -550,6 +551,38 @@ def _format_code_block_element(el: ET.Element) -> str:
     return _format_fenced_code(code_txt, raw_lang=raw_lang, caption=caption)
 
 
+def _format_table_code_block(code_txt: str, *, raw_lang: str = "", caption: str = "") -> str:
+    """Format a multi-line or block code snippet as a single-line HTML <pre><code> inside GFM pipe tables."""
+    norm_code = code_txt.replace("\r\n", "\n").replace("\r", "\n")
+    lang = _normalize_code_lang(raw_lang, norm_code)
+    escaped = (
+        norm_code.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", "&#124;")
+        .replace("$", "&#36;")
+    )
+    single_line = escaped.replace("\n", "<br>")
+    block_html = f'<pre><code class="language-{lang}">{single_line}</code></pre>'
+    cap = caption.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    if cap:
+        escaped_cap = (
+            cap.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        escaped_cap = re.sub(r"(?<!\\)\|", r"\\|", escaped_cap)
+        return f"**{escaped_cap}**<br>{block_html}"
+    return block_html
+
+
+def _format_table_code_block_element(el: ET.Element) -> str:
+    raw_lang = _extract_element_raw_lang(el)
+    caption = el.attrib.get("caption") or ""
+    code_txt = _extract_code_text(el)
+    return _format_table_code_block(code_txt, raw_lang=raw_lang, caption=caption)
+
+
 def _has_only_code_content(el: ET.Element, *, inside_code: bool = False) -> tuple[bool, bool]:
     """Return (is_valid_pure_code_tree, saw_code_tag)."""
     is_code_here = inside_code or el.tag == "code"
@@ -583,6 +616,19 @@ def _try_format_multiline_code_paragraph(p_el: ET.Element) -> str | None:
     return _format_fenced_code(code_txt, raw_lang=raw_lang)
 
 
+def _try_format_multiline_code_in_table(el: ET.Element) -> str | None:
+    """If an element inside a table cell contains only multi-line code, format as single-line <pre><code>."""
+    ok, saw_code = _has_only_code_content(el, inside_code=False)
+    if not (ok and saw_code):
+        return None
+    code_txt = _extract_code_text(el)
+    if "\n" not in code_txt:
+        return None
+    raw_lang = _extract_element_raw_lang(el)
+    caption = el.attrib.get("caption") or ""
+    return _format_table_code_block(code_txt, raw_lang=raw_lang, caption=caption)
+
+
 def _format_inline_code_span(code_txt: str) -> str:
     if not code_txt:
         return ""
@@ -603,14 +649,17 @@ def _render_inline_child(child: ET.Element, img_map: dict[str, str], *, in_table
             return ""
         if "\n" in code_txt:
             if in_table:
-                return "<br>".join(_format_inline_code_span(ln) for ln in code_txt.splitlines() if ln.strip())
+                return _format_table_code_block(
+                    code_txt,
+                    raw_lang=_extract_element_raw_lang(child),
+                    caption=child.attrib.get("caption") or "",
+                )
             fenced = _format_fenced_code(code_txt, raw_lang=_extract_element_raw_lang(child))
             return f"\n\n{fenced}\n\n"
         return _format_inline_code_span(code_txt)
     if tag == "pre" or tag == "code-block":
         if in_table:
-            code_txt = _extract_code_text(child)
-            return "<br>".join(_format_inline_code_span(ln) for ln in code_txt.splitlines() if ln.strip())
+            return _format_table_code_block_element(child)
         return f"\n\n{_format_code_block_element(child)}\n\n"
 
     inner = _render_inline(child, img_map, in_table=in_table)
@@ -627,6 +676,9 @@ def _render_inline_child(child: ET.Element, img_map: dict[str, str], *, in_table
             return inner
         return f"*{inner}*"
     if tag == "latex":
+        if in_table:
+            expr = " ".join(ln.strip() for ln in inner.splitlines() if ln.strip())
+            return f"${expr}$" if expr else ""
         return f"${inner.strip()}$"
     if tag == "a":
         href = child.attrib.get("href", "")
@@ -641,7 +693,7 @@ def _render_inline_child(child: ET.Element, img_map: dict[str, str], *, in_table
         rel = img_map.get(tok, tok)
         return f"![白板]({rel})"
     if tag == "br":
-        return "  \n"
+        return "<br>" if in_table else "  \n"
     return inner
 
 
@@ -745,6 +797,301 @@ def _render_paragraph_element(p_el: ET.Element, img_map: dict[str, str]) -> str:
     return _render_inline(p_el, img_map).strip()
 
 
+def _is_checkbox_done(el: ET.Element) -> bool:
+    val = (el.attrib.get("done") or el.attrib.get("checked") or "").strip().lower()
+    return val in ("true", "1", "yes")
+
+
+def _clean_table_inline_fragment(text: str) -> str:
+    cleaned = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    cleaned = re.sub(r"^(?:<br>\s*)+|(?:\s*<br>)+$", "", cleaned).strip()
+    return cleaned
+
+
+def _render_table_paragraph_element(p_el: ET.Element, img_map: dict[str, str]) -> str:
+    sub = list(p_el)
+    if (
+        len(sub) == 1
+        and sub[0].tag == "latex"
+        and not (p_el.text or "").strip()
+        and not (sub[0].tail or "").strip()
+    ):
+        expr = " ".join(ln.strip() for ln in (sub[0].text or "").splitlines() if ln.strip())
+        return f"${expr}$" if expr else ""
+
+    multiline_code = _try_format_multiline_code_in_table(p_el)
+    if multiline_code is not None:
+        return multiline_code
+
+    return _clean_table_inline_fragment(_render_inline(p_el, img_map, in_table=True))
+
+
+def _render_table_item_with_prefix(
+    item_el: ET.Element,
+    img_map: dict[str, str],
+    *,
+    prefix: str,
+    depth: int,
+) -> list[str]:
+    pure_code = _try_format_multiline_code_in_table(item_el)
+    if pure_code is not None:
+        return [f"{prefix}{pure_code}"]
+
+    if not any(_is_block_child_in_list(ch) for ch in item_el):
+        txt = _clean_table_inline_fragment(_render_inline(item_el, img_map, in_table=True))
+        return [f"{prefix}{txt}"] if txt else []
+
+    segments: list[tuple[str, str]] = []
+    inline_buf: list[str] = []
+    if item_el.text:
+        inline_buf.append(item_el.text)
+
+    def _flush_inline() -> None:
+        flushed = _clean_table_inline_fragment("".join(inline_buf))
+        inline_buf.clear()
+        if flushed:
+            kind = "pre" if flushed.startswith("<pre") else "content"
+            segments.append((kind, flushed))
+
+    for ch in item_el:
+        if _is_block_child_in_list(ch):
+            _flush_inline()
+            if ch.tag in ("ul", "ol"):
+                for sub_line in _render_table_list_element(ch, img_map, depth=depth + 1):
+                    segments.append(("nested", sub_line))
+            elif ch.tag == "checkbox":
+                has_own_before = any(k != "nested" for k, _ in segments)
+                cb_depth = depth + 1 if has_own_before else depth
+                for sub_line in _render_table_checkbox_element(ch, img_map, depth=cb_depth):
+                    segments.append(("nested", sub_line))
+            else:
+                for blk in _render_table_block_element(ch, img_map):
+                    if blk:
+                        kind = "pre" if blk.startswith("<pre") else "content"
+                        segments.append((kind, blk))
+        else:
+            inline_buf.append(_render_inline_child(ch, img_map, in_table=True))
+        if ch.tail:
+            inline_buf.append(ch.tail)
+    _flush_inline()
+
+    if not segments:
+        return []
+
+    if all(kind == "nested" for kind, _ in segments):
+        return [txt for _, txt in segments]
+
+    out_lines: list[str] = []
+    prefixed_first = False
+    cont_indent = "&nbsp;&nbsp;" * (depth + 1)
+    for kind, txt in segments:
+        if kind == "nested":
+            out_lines.append(txt)
+        elif not prefixed_first:
+            out_lines.append(f"{prefix}{txt}")
+            prefixed_first = True
+        elif kind == "pre":
+            out_lines.append(txt)
+        else:
+            out_lines.append(f"{cont_indent}{txt}")
+    return out_lines
+
+
+def _render_table_checkbox_element(
+    cb_el: ET.Element,
+    img_map: dict[str, str],
+    *,
+    depth: int = 0,
+) -> list[str]:
+    marker = "☑" if _is_checkbox_done(cb_el) else "☐"
+    indent = "&nbsp;&nbsp;" * depth
+    return _render_table_item_with_prefix(
+        cb_el,
+        img_map,
+        prefix=f"{indent}{marker} ",
+        depth=depth,
+    )
+
+
+def _render_table_list_element(
+    list_el: ET.Element,
+    img_map: dict[str, str],
+    *,
+    depth: int = 0,
+) -> list[str]:
+    is_ordered = list_el.tag == "ol"
+    indent = "&nbsp;&nbsp;" * depth
+    rendered_lines: list[str] = []
+    item_idx = 0
+    for child in list_el:
+        if child.tag == "checkbox":
+            rendered_lines.extend(_render_table_checkbox_element(child, img_map, depth=depth))
+            continue
+        if child.tag in ("ul", "ol"):
+            rendered_lines.extend(_render_table_list_element(child, img_map, depth=depth + 1))
+            continue
+        item_idx += 1
+        if "done" in child.attrib or "checked" in child.attrib:
+            marker = "☑" if _is_checkbox_done(child) else "☐"
+            prefix = f"{indent}{marker} "
+        elif is_ordered:
+            prefix = f"{item_idx}. " if depth == 0 else f"{indent}{item_idx}) "
+        else:
+            prefix = "• " if depth == 0 else f"{indent}◦ "
+        rendered_lines.extend(
+            _render_table_item_with_prefix(child, img_map, prefix=prefix, depth=depth)
+        )
+    return rendered_lines
+
+
+def _render_table_block_element(child: ET.Element, img_map: dict[str, str]) -> list[str]:
+    tag = child.tag
+    if tag == "p":
+        rendered = _render_table_paragraph_element(child, img_map)
+        return [rendered] if rendered else []
+    if tag in ("pre", "code-block", "code"):
+        code_txt = _extract_code_text(child)
+        if not code_txt:
+            return []
+        return [_format_table_code_block_element(child)]
+    if tag in ("ul", "ol"):
+        return _render_table_list_element(child, img_map, depth=0)
+    if tag == "checkbox":
+        return _render_table_checkbox_element(child, img_map, depth=0)
+    if tag == "img":
+        tok = child.attrib.get("src") or child.attrib.get("token") or ""
+        alt = (child.attrib.get("alt") or "image").replace("\n", " ").strip()[:60]
+        rel = img_map.get(tok, tok)
+        return [f"![{alt}]({rel})"]
+    if tag == "whiteboard":
+        tok = child.attrib.get("token") or child.attrib.get("src") or ""
+        rel = img_map.get(tok, tok)
+        return [f"![白板]({rel})"]
+    if tag == "callout":
+        emoji = child.attrib.get("emoji", "💡")
+        sub_blocks: list[str] = []
+        for sub in child:
+            sub_blocks.extend(_render_table_block_element(sub, img_map))
+        if not sub_blocks:
+            txt = _clean_table_inline_fragment(_render_inline(child, img_map, in_table=True))
+            if txt:
+                sub_blocks = [txt]
+        if sub_blocks:
+            sub_blocks[0] = f"{emoji} {sub_blocks[0]}" if emoji else sub_blocks[0]
+        return sub_blocks
+    if tag == "blockquote":
+        if any(_is_block_child_in_list(ch) for ch in child):
+            sub_blocks = []
+            for sub in child:
+                sub_blocks.extend(_render_table_block_element(sub, img_map))
+            return sub_blocks
+        txt = _clean_table_inline_fragment(_render_inline(child, img_map, in_table=True))
+        return [txt] if txt else []
+    if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        heading_txt = _clean_table_inline_fragment(_render_inline(child, img_map, in_table=True))
+        return [f"**{heading_txt}**"] if heading_txt else []
+    if tag in ("hr", "divider"):
+        return ["---"]
+    if tag == "grid":
+        cols = [c for c in child if c.tag == "column"]
+        out_grid: list[str] = []
+        for col in cols:
+            for sub in col:
+                out_grid.extend(_render_table_block_element(sub, img_map))
+        return out_grid
+    if tag == "table":
+        nested_rows: list[str] = []
+        for tr in _iter_table_rows(child):
+            row_cells = [
+                _render_table_cell(c, img_map)
+                for c in tr
+                if c.tag in ("td", "th")
+            ]
+            if any(row_cells):
+                nested_rows.append(" / ".join(c for c in row_cells if c))
+        return nested_rows
+    txt = _clean_table_inline_fragment(_render_inline(child, img_map, in_table=True))
+    return [txt] if txt else []
+
+
+def _render_table_cell(cell: ET.Element, img_map: dict[str, str]) -> str:
+    pure_code = _try_format_multiline_code_in_table(cell)
+    if pure_code is not None:
+        blocks = [pure_code]
+    elif any(_is_block_child_in_list(ch) for ch in cell):
+        blocks = []
+        inline_buf: list[str] = []
+        if cell.text:
+            inline_buf.append(cell.text)
+        for ch in cell:
+            if _is_block_child_in_list(ch):
+                flushed = _clean_table_inline_fragment("".join(inline_buf))
+                inline_buf.clear()
+                if flushed:
+                    blocks.append(flushed)
+                blocks.extend(_render_table_block_element(ch, img_map))
+            else:
+                inline_buf.append(_render_inline_child(ch, img_map, in_table=True))
+            if ch.tail:
+                inline_buf.append(ch.tail)
+        flushed = _clean_table_inline_fragment("".join(inline_buf))
+        if flushed:
+            blocks.append(flushed)
+    else:
+        txt = _clean_table_inline_fragment(_render_inline(cell, img_map, in_table=True))
+        blocks = [txt] if txt else []
+
+    cell_txt = "<br>".join(b for b in blocks if b)
+    cell_txt = cell_txt.replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
+    cell_txt = re.sub(r"(?<!\\)\|", r"\\|", cell_txt)
+    return cell_txt
+
+
+def _iter_table_rows(table_el: ET.Element) -> list[ET.Element]:
+    rows: list[ET.Element] = []
+    for child in table_el:
+        if child.tag == "tr":
+            rows.append(child)
+        elif child.tag in ("thead", "tbody", "tfoot"):
+            for sub in child:
+                if sub.tag == "tr":
+                    rows.append(sub)
+    return rows
+
+
+def _render_table_element(table_el: ET.Element, img_map: dict[str, str]) -> str:
+    rows: list[list[str]] = []
+    for tr in _iter_table_rows(table_el):
+        cells: list[str] = []
+        for cell in tr:
+            if cell.tag not in ("td", "th"):
+                continue
+            cells.append(_render_table_cell(cell, img_map))
+            raw_colspan = (cell.attrib.get("colspan") or cell.attrib.get("col_span") or "").strip()
+            if raw_colspan.isdigit():
+                span = int(raw_colspan)
+                if span > 1:
+                    cells.extend([""] * (span - 1))
+        if cells:
+            rows.append(cells)
+
+    if not rows:
+        return ""
+    ncols = max(len(r) for r in rows)
+    if ncols == 0:
+        return ""
+
+    header = rows[0] + [""] * (ncols - len(rows[0]))
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * ncols) + " |",
+    ]
+    for r in rows[1:]:
+        r_pad = r + [""] * (ncols - len(r))
+        lines.append("| " + " | ".join(r_pad) + " |")
+    return "\n".join(lines)
+
+
 def _render_single_block_element(child: ET.Element, img_map: dict[str, str]) -> list[str]:
     tag = child.tag
     if tag == "p":
@@ -752,6 +1099,13 @@ def _render_single_block_element(child: ET.Element, img_map: dict[str, str]) -> 
         return [rendered] if rendered else []
     if tag in ("pre", "code-block", "code"):
         return [_format_code_block_element(child)]
+    if tag == "table":
+        rendered_table = _render_table_element(child, img_map)
+        return [rendered_table] if rendered_table else []
+    if tag == "checkbox":
+        marker = "[x]" if _is_checkbox_done(child) else "[ ]"
+        txt = _render_inline(child, img_map).strip()
+        return [f"- {marker} {txt}"] if txt else [f"- {marker}"]
     if tag == "callout":
         emoji = child.attrib.get("emoji", "💡")
         sub_blocks = _render_block_children(child, img_map)
@@ -856,16 +1210,16 @@ def convert_feishu_xml_to_markdown(
             if cols:
                 col_cells: list[str] = []
                 cap_cells: list[str] = []
-                has_fenced_in_col = False
+                has_complex_in_col = False
                 for col in cols:
                     items = _render_block_children(col, img_map)
-                    if any("```" in it for it in items):
-                        has_fenced_in_col = True
+                    if any("```" in it or it.lstrip().startswith("| ") for it in items):
+                        has_complex_in_col = True
                     img_item = next((it for it in items if it.startswith("![")), "")
                     cap_items = [it for it in items if it != img_item]
                     col_cells.append(img_item or " ")
                     cap_cells.append(" ".join(cap_items).replace("\n", "<br>"))
-                if any(c.startswith("![") for c in col_cells) and not has_fenced_in_col:
+                if any(c.startswith("![") for c in col_cells) and not has_complex_in_col:
                     body_lines.append("| " + " | ".join(col_cells) + " |")
                     body_lines.append("| " + " | ".join([":---:"] * len(col_cells)) + " |")
                     if any(c.strip() for c in cap_cells):
@@ -896,29 +1250,15 @@ def convert_feishu_xml_to_markdown(
             if items:
                 body_lines.extend(items)
                 body_lines.append("")
-        elif tag == "table":
-            rows: list[list[str]] = []
-            for section in child:
-                if section.tag in ("thead", "tbody"):
-                    for tr in section:
-                        cells: list[str] = []
-                        for cell in tr:
-                            cell_txt = " ".join(
-                                _render_inline(p, img_map, in_table=True).strip() for p in cell
-                            ).strip()
-                            if not cell_txt:
-                                cell_txt = _render_inline(cell, img_map, in_table=True).strip()
-                            cell_txt = cell_txt.replace("\n", "<br>").replace("|", "\\|")
-                            cells.append(cell_txt)
-                        rows.append(cells)
-            if rows:
-                ncols = len(rows[0])
-                body_lines.append("| " + " | ".join(rows[0]) + " |")
-                body_lines.append("| " + " | ".join(["---"] * ncols) + " |")
-                for r in rows[1:]:
-                    r_pad = r + [""] * (ncols - len(r))
-                    body_lines.append("| " + " | ".join(r_pad[:ncols]) + " |")
+        elif tag == "checkbox":
+            blocks = _render_single_block_element(child, img_map)
+            if blocks:
+                body_lines.extend(blocks)
                 body_lines.append("")
+        elif tag == "table":
+            rendered_table = _render_table_element(child, img_map)
+            if rendered_table:
+                body_lines.append(f"{rendered_table}\n")
         elif tag in ("pre", "code-block", "code"):
             body_lines.append(f"{_format_code_block_element(child)}\n")
         elif tag in ("hr", "divider"):
@@ -934,14 +1274,11 @@ def convert_feishu_xml_to_markdown(
     fm_lines = [
         "---",
         f"title: {json.dumps(title_txt, ensure_ascii=False)}",
-        "zone: sources",
-        "kind: feishu",
         "aliases: []",
         "tags: []",
         f"source_url: {source_url}",
         f"feishu_doc_token: {doc_token}",
         "skill: aiwiki-import-feishu",
-        "status: active",
         f"updated_at: {date.today().isoformat()}",
         "---",
         "",
@@ -991,6 +1328,7 @@ def import_feishu_doc(
     )
 
     root = ET.fromstring(f"<doc>{xml_content}</doc>")
+    table_count = sum(1 for elem in root.iter() if elem.tag == "table")
     media_tasks: list[tuple[str, str]] = []
     seen_tokens: set[str] = set()
     for elem in root.iter():
@@ -1038,6 +1376,7 @@ def import_feishu_doc(
         "bucket": bucket,
         "downloaded_images": img_map,
         "prepared_md_path": str(prepared_path),
+        "table_count": table_count,
         "chars": len(prepared_md),
     }
 
@@ -1179,6 +1518,256 @@ def trim_vault_whiteboards(vault_root: Path, *, padding: int = 24) -> dict[str, 
     }
 
 
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)",
+    re.DOTALL,
+)
+_TABLE_DELIM_LINE_RE = re.compile(
+    r"^\|[ \t]*:?-{3,}:?(?:[ \t]*\|[ \t]*:?-{3,}:?)*[ \t]*\|?$"
+)
+
+
+def _split_frontmatter_fallback(text: str) -> tuple[dict[str, Any], str]:
+    m = _FRONTMATTER_BLOCK_RE.match(text)
+    if not m:
+        return {}, text
+    raw_yaml = m.group(1)
+    body = text[m.end() :]
+    try:
+        import yaml  # type: ignore
+
+        parsed = yaml.safe_load(raw_yaml)
+        if isinstance(parsed, dict):
+            return parsed, body
+    except Exception:
+        pass
+
+    fm: dict[str, Any] = {}
+    for line in raw_yaml.splitlines():
+        if ":" not in line or line.startswith((" ", "\t", "-")):
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip()
+        val_str = v.strip()
+        if not key:
+            continue
+        if val_str.startswith(("[", '"', "'")):
+            try:
+                fm[key] = json.loads(val_str.replace("'", '"')) if val_str.startswith("[") else val_str.strip("\"'")
+                continue
+            except Exception:
+                pass
+        fm[key] = val_str
+    return fm, body
+
+
+def _render_markdown_with_frontmatter(
+    prepared_md: str,
+    *,
+    preserved_aliases: Any = None,
+    preserved_tags: Any = None,
+) -> str:
+    repo_candidate = Path(__file__).resolve().parents[3]
+    if (repo_candidate / "aiwiki" / "markdown.py").is_file() and str(repo_candidate) not in sys.path:
+        sys.path.insert(0, str(repo_candidate))
+
+    normalize_fn = None
+    try:
+        from aiwiki.markdown import normalize_math  # type: ignore
+
+        normalize_fn = normalize_math
+    except Exception:
+        normalize_fn = None
+
+    fm, body = _split_frontmatter_fallback(prepared_md)
+    if preserved_aliases:
+        fm["aliases"] = preserved_aliases
+    if preserved_tags:
+        fm["tags"] = preserved_tags
+    if "updated_at" in fm and fm["updated_at"] is not None:
+        fm["updated_at"] = str(fm["updated_at"])
+
+    final_body = (normalize_fn(body) if normalize_fn is not None else body).strip() + "\n"
+
+    try:
+        import yaml  # type: ignore
+
+        dumped = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
+        return f"---\n{dumped}\n---\n\n{final_body}"
+    except Exception:
+        patched = prepared_md
+        if preserved_aliases:
+            patched = re.sub(
+                r"^aliases:\s*\[.*\]$",
+                f"aliases: {json.dumps(preserved_aliases, ensure_ascii=False)}",
+                patched,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        if preserved_tags:
+            patched = re.sub(
+                r"^tags:\s*\[.*\]$",
+                f"tags: {json.dumps(preserved_tags, ensure_ascii=False)}",
+                patched,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        if normalize_fn is not None:
+            _, p_body = _split_frontmatter_fallback(patched)
+            fm_m = _FRONTMATTER_BLOCK_RE.match(patched)
+            if fm_m:
+                return f"{patched[:fm_m.end()]}\n{normalize_fn(p_body).strip()}\n"
+        return patched
+
+
+def _count_markdown_tables(markdown_text: str) -> int:
+    _, body = _split_frontmatter_fallback(markdown_text)
+    in_fence = False
+    fence_marker = ""
+    count = 0
+    prev_was_pipe = False
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = ""
+            prev_was_pipe = False
+            continue
+        if in_fence:
+            continue
+        is_pipe = stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2
+        if is_pipe and prev_was_pipe and _TABLE_DELIM_LINE_RE.match(stripped):
+            count += 1
+        prev_was_pipe = is_pipe
+    return count
+
+
+def _atomic_write_file(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def reimport_vault_feishu_docs(vault_root: Path, *, workers: int = 6) -> dict[str, Any]:
+    """Concurrently re-import all Feishu-sourced documents across `<vault_root>/docs/**/*.md`."""
+    vault_path = Path(vault_root).expanduser().resolve()
+    docs_dir = vault_path / "docs"
+    if not docs_dir.is_dir():
+        return {
+            "vault_root": str(vault_path),
+            "reimported_count": 0,
+            "docs_with_tables": [],
+            "changed_docs": [],
+            "documents": [],
+        }
+
+    targets: list[tuple[Path, str, str, dict[str, Any]]] = []
+    for doc_path in sorted(docs_dir.rglob("*.md")):
+        if not doc_path.is_file():
+            continue
+        rel_parts = doc_path.relative_to(docs_dir).parts
+        if any(p.startswith(".") or p in ("attachments", "stylesheets") for p in rel_parts):
+            continue
+        if doc_path.name == "catalog.md" and len(rel_parts) == 1:
+            continue
+        try:
+            orig_text = doc_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fm, _ = _split_frontmatter_fallback(orig_text)
+        has_feishu_marker = bool(
+            fm.get("feishu_doc_token")
+            or str(fm.get("skill") or "").strip() == "aiwiki-import-feishu"
+            or str(fm.get("kind") or "").strip().lower() == "feishu"
+        )
+        source_url = str(fm.get("source_url") or "").strip()
+        if has_feishu_marker and source_url:
+            targets.append((doc_path, source_url, orig_text, fm))
+
+    if not targets:
+        return {
+            "vault_root": str(vault_path),
+            "reimported_count": 0,
+            "docs_with_tables": [],
+            "changed_docs": [],
+            "documents": [],
+        }
+
+    def _reimport_one(item: tuple[Path, str, str, dict[str, Any]]) -> dict[str, Any]:
+        doc_path, source_url, orig_text, orig_fm = item
+        slug = doc_path.stem
+        res = import_feishu_doc(
+            source_url,
+            vault_root=vault_path,
+            slug=slug,
+            workers=2,
+        )
+        prepared_md = Path(res["prepared_md_path"]).read_text(encoding="utf-8")
+        orig_aliases = orig_fm.get("aliases")
+        orig_tags = orig_fm.get("tags")
+        preserved_aliases = orig_aliases if orig_aliases else None
+        preserved_tags = orig_tags if orig_tags else None
+
+        final_md = _render_markdown_with_frontmatter(
+            prepared_md,
+            preserved_aliases=preserved_aliases,
+            preserved_tags=preserved_tags,
+        )
+        raw_tc = res.get("table_count")
+        table_count = raw_tc if isinstance(raw_tc, int) else _count_markdown_tables(final_md)
+        changed = final_md != orig_text
+        _atomic_write_file(doc_path, final_md)
+        return {
+            "slug": slug,
+            "path": doc_path.relative_to(vault_path).as_posix(),
+            "title": res.get("title", ""),
+            "doc_token": res.get("doc_token", ""),
+            "source_url": source_url,
+            "table_count": table_count,
+            "changed": changed,
+        }
+
+    max_w = max(1, min(workers, len(targets)))
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        futures = [pool.submit(_reimport_one, item) for item in targets]
+        doc_results = [fut.result() for fut in futures]
+
+    docs_with_tables = [r["slug"] for r in doc_results if r["table_count"] > 0]
+    changed_docs = [r["slug"] for r in doc_results if r["changed"]]
+    return {
+        "vault_root": str(vault_path),
+        "reimported_count": len(doc_results),
+        "docs_with_tables": docs_with_tables,
+        "changed_docs": changed_docs,
+        "documents": doc_results,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch a Feishu doc, concurrently archive media, and emit compliant Markdown."
@@ -1187,11 +1776,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vault", type=Path, default=None, help="Target AIWiki vault root")
     parser.add_argument("--slug", default=None, help="Target slug (defaults to feishu-<title-slug>)")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output dir for prepared.md")
-    parser.add_argument("--workers", type=int, default=4, help="Concurrent media download workers")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Concurrent workers (default: 4 for single doc media, 6 for --reimport-vault)",
+    )
     parser.add_argument(
         "--trim-whiteboards",
         action="store_true",
         help="Batch auto-crop excessive whitespace on all whiteboard images in --vault",
+    )
+    parser.add_argument(
+        "--reimport-vault",
+        action="store_true",
+        help="Concurrently re-import all kind: feishu docs under <vault>/docs/sources/",
     )
     parser.add_argument(
         "--padding",
@@ -1215,15 +1814,31 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    if args.reimport_vault:
+        if args.vault is None:
+            parser.error("--vault is required when --reimport-vault is passed")
+        w = args.workers if args.workers is not None else 6
+        res = reimport_vault_feishu_docs(args.vault, workers=w)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Re-imported {res['reimported_count']} Feishu docs "
+                f"({len(res['changed_docs'])} changed, {len(res['docs_with_tables'])} with tables)"
+            )
+        return 0
+
     if not args.doc:
-        parser.error("the following arguments are required: doc (unless --trim-whiteboards is passed)")
+        parser.error(
+            "the following arguments are required: doc (unless --trim-whiteboards or --reimport-vault is passed)"
+        )
 
     res = import_feishu_doc(
         args.doc,
         vault_root=args.vault,
         slug=args.slug,
         out_dir=args.out_dir,
-        workers=args.workers,
+        workers=args.workers if args.workers is not None else 4,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

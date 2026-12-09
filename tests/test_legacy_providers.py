@@ -137,6 +137,66 @@ def test_online_embed_path_with_mock_client(monkeypatch: pytest.MonkeyPatch) -> 
     assert client_created["count"] == 1
 
 
+def test_openai_native_batch_embed_path_and_dims_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AIWIKI_EMBED_PROVIDER", "openai")
+    monkeypatch.setenv("EMBED_MODEL", "doubao-embedding-text-240715")
+    monkeypatch.setenv("EMBED_DIMS", "4")
+    monkeypatch.setenv("AIWIKI_EMBED_BATCH_SIZE", "2")
+
+    create_calls: list[dict] = []
+
+    class FakeEmbeddingsAPI:
+        def __init__(self, reject_dims: bool = False) -> None:
+            self.reject_dims = reject_dims
+
+        def create(self, **kwargs):
+            create_calls.append(dict(kwargs))
+            if self.reject_dims and "dimensions" in kwargs:
+                req = httpx.Request("POST", "https://example.invalid/embeddings")
+                raise APIError("dimensions parameter is not supported", request=req, body=None)
+            inp = kwargs["input"]
+            # Return reversed order to verify index-based re-ordering
+            data = [
+                SimpleNamespace(index=i, embedding=[float(len(t))] * 4)
+                for i, t in reversed(list(enumerate(inp)))
+            ]
+            return SimpleNamespace(data=data)
+
+    def _make_client(reject_dims: bool = False):
+        class FakeOpenAIClient:
+            embeddings = FakeEmbeddingsAPI(reject_dims=reject_dims)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        return FakeOpenAIClient()
+
+    monkeypatch.setattr(embeddings, "_client", lambda: _make_client(reject_dims=False))
+    vecs = embeddings.embed_texts(["x", "yy", "zzz"])
+    assert vecs == [[1.0] * 4, [2.0] * 4, [3.0] * 4]
+    # 3 items with batch_size=2 -> 2 HTTP batch requests instead of 3 individual requests
+    assert len(create_calls) == 2
+    assert create_calls[0]["input"] == ["x", "yy"]
+    assert create_calls[1]["input"] == ["zzz"]
+    assert create_calls[0]["dimensions"] == 4
+
+    # Auto-detect standard text embedding model prefix + dimensions fallback
+    create_calls.clear()
+    monkeypatch.delenv("AIWIKI_EMBED_PROVIDER", raising=False)
+    monkeypatch.setenv("EMBED_MODEL", "text-embedding-3-small")
+    monkeypatch.setattr(embeddings, "_client", lambda: _make_client(reject_dims=True))
+    single = embeddings.embed_text("abcd")
+    assert single == [4.0] * 4
+    assert len(create_calls) == 2
+    assert "dimensions" in create_calls[0]
+    assert "dimensions" not in create_calls[1]
+
+
 # ---------------------------------------------------------------------------
 # aiwiki.llm
 # ---------------------------------------------------------------------------
@@ -274,10 +334,7 @@ def test_client_constructors_offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
     asyncio.run(_check_async())
 
-    # Verify aiwiki.config helpers and envcfg backwards-compatibility re-export
-    import envcfg
-
-    assert envcfg.embed_dims == config.embed_dims
+    # Verify aiwiki.config helpers
     monkeypatch.setenv("AIWIKI_TEST_INT", "not-an-int")
     assert config._parse_int_env("AIWIKI_TEST_INT", default=512) == 512
     monkeypatch.setenv("AIWIKI_TEST_INT", "1024")

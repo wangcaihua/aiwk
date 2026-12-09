@@ -30,15 +30,10 @@ llm_model: str | None = os.getenv("LLM_MODEL")
 embed_model: str | None = os.getenv("EMBED_MODEL")
 embed_dims: int = _parse_int_env("EMBED_DIMS", default=2048)
 
-img_model: str | None = os.getenv("IMG_MODEL")
-tts_model: str | None = os.getenv("TTS_MODEL")
-
 __all__ = [
     "base_url",
     "api_key",
     "llm_model",
     "embed_model",
     "embed_dims",
-    "img_model",
-    "tts_model",
 ]

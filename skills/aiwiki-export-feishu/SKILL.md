@@ -3,11 +3,11 @@ name: aiwiki-export-feishu
 description: >
   Export AIWiki Vault Markdown pages to Feishu / Lark Docs in two modes: Mode A
   single-page high-fidelity export and Mode B topic-synthesized export across the Vault
-  via aiwiki search/links/read. Uploads local attachments, converts multi-image Markdown
-  tables into Feishu <grid> multi-column layouts, creates or updates Feishu docs in place
-  via any Feishu writer/skill, and binds feishu_doc_token back into frontmatter via
-  aiwiki write --patch. Use whenever the user asks to export, publish, or sync AIWiki
-  pages or topics to Feishu / Lark Docs.
+  via 3-level progressive disclosure (aiwiki search -> outline -> read --section).
+  Uploads local attachments, converts multi-image Markdown tables into Feishu <grid>
+  multi-column layouts, creates or updates Feishu docs in place via any Feishu writer/skill,
+  and binds feishu_doc_token back into frontmatter via aiwiki write --patch. Use whenever
+  the user asks to export, publish, or sync AIWiki pages or topics to Feishu / Lark Docs.
 ---
 
 # AIWiki Export to Feishu / Lark Document (`aiwiki-export-feishu`)
@@ -23,7 +23,7 @@ Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) u
 ## Prerequisites
 
 - Any Feishu / Lark writer capable of creating/updating Docx documents and uploading images (e.g., `lark-cli`, `lark-doc` / `lark-wiki` skills, or Feishu OpenAPI).
-- AIWiki CLI (`aiwiki`) or MCP (`wiki_*`) pointing at the target Vault.
+- AIWiki CLI (`aiwiki`) pointing at the target Vault.
 
 ---
 
@@ -55,10 +55,10 @@ Inspect the returned frontmatter and body:
 
 ### Step 4: Bind `feishu_doc_token` Back to Vault Frontmatter
 
-If a new document was created (or the token changed), persist `feishu_doc_token` in the source Markdown's frontmatter so future exports update in place (triggers an `M0` metadata-only sync with **0 embedding cost**):
+If a new document was created (or the token changed), persist `feishu_doc_token` in the source Markdown's frontmatter so future exports update in place:
 
 ```bash
-aiwiki write --zone <zone> --slug <slug> --file <updated.md> --patch --json
+aiwiki write <rel-path> --file <updated.md> --patch --json
 ```
 
 *(Alternatively, pass `--frontmatter-json '{"feishu_doc_token":"<doc-token>"}'` with `--patch`.)*
@@ -67,30 +67,30 @@ Run `aiwiki lint --json` to confirm the Vault remains error-free.
 
 ---
 
-## Mode B: Topic-Synthesized Export
+## Mode B: Topic-Synthesized Export (via Progressive Disclosure)
 
-### Step 1: Gather Context Across the Vault
+### Step 1: Gather Context Across the Vault (L1 → L2 → L3)
 
-Use hybrid search and 1-hop knowledge-graph traversal to collect all relevant pages for `<topic>`:
-
-```bash
-aiwiki search "<topic>" --scope all -k 10 --json
-aiwiki links <primary-wiki-page> --hops 1 --direction both --json
-```
-
-Read targeted `## H2` sections to keep context focused and concise:
-
-```bash
-aiwiki read <rel-path> --section "<H2-title>" --json
-```
+1. **Level 1 (Locate relevant docs)**: Search L1 document summaries (or read `docs/catalog.md`):
+   ```bash
+   aiwiki search "<topic>" -k 10 --json
+   ```
+2. **Level 2 (Inspect structure & H3 summaries)**: View the heading tree and section summaries of top candidate documents:
+   ```bash
+   aiwiki outline <rel-path>
+   ```
+3. **Level 3 (Read targeted sections)**: Load only the relevant `H2` or `H2 > H3` raw sections into context:
+   ```bash
+   aiwiki read <rel-path> --section "<H2 > H3>" --json
+   ```
 
 ### Step 2: Synthesize, Convert & Publish
 
-1. Compose a cohesive, reader-friendly Feishu document prioritizing distilled `wiki/` pages (`wiki/topics/`, `wiki/entities/`) and citing `notes/` or `sources/` where appropriate.
+1. Compose a cohesive, reader-friendly Feishu document synthesizing the selected sections.
 2. Follow **Mode A, Step 2** for uploading local attachments, converting multi-image Markdown tables to Feishu `<grid>` multi-column layouts, preserving math/code blocks, and rewriting internal links.
 3. Create or update the target Feishu document via your Feishu writer/skill.
-4. If the topic maps to a canonical `wiki/topics/<slug>.md` page, bind the resulting `feishu_doc_token` back to that page's frontmatter via:
+4. If the topic maps to a canonical Vault Markdown file, bind the resulting `feishu_doc_token` back to its frontmatter via:
    ```bash
-   aiwiki write --zone wiki/topics --slug <slug> --file <updated.md> --patch --json
+   aiwiki write <rel-path> --file <updated.md> --patch --json
    ```
    and confirm `aiwiki lint --json` passes with 0 errors.

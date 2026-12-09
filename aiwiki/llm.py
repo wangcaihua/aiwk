@@ -50,6 +50,21 @@ def _echo_json(system: str, user: str) -> dict[str, Any]:
                 },
             ]
         }
+    if "summaries" in combined:
+        # Extract section keys if provided as [SECTION key] blocks in echo mode
+        found_keys = re.findall(r"\[SECTION\s+([^\]]+)\]", user)
+        if found_keys:
+            return {
+                "summaries": {
+                    k.strip(): f"Echo summary for {k.strip()}."
+                    for k in found_keys
+                }
+            }
+        return {"summaries": {}}
+    if "doc_summary" in combined or "summary" in combined:
+        first_line = next((ln.strip() for ln in user.splitlines() if ln.strip()), "Document")
+        clean_title = first_line.lstrip("# ").strip()[:80]
+        return {"summary": f"Echo document summary for {clean_title}."}
     return {
         "echo": True,
         "system": system[:80],
@@ -73,23 +88,45 @@ def async_client() -> AsyncOpenAI:
     return AsyncOpenAI(base_url=base_url, api_key=api_key)
 
 
+def _default_json_max_tokens() -> int:
+    raw = os.getenv("AIWIKI_LLM_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            return max(1024, min(65536, int(raw)))
+        except ValueError:
+            pass
+    return 16384
+
+
 def _extract_json(text: str) -> dict[str, Any]:
-    """从模型输出中提取 JSON，兼容 ```json 代码块包裹的情况。"""
+    """从模型输出中提取 JSON，兼容 ```json 代码块包裹与字符串内未转义换行符。"""
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
     payload = fence.group(1) if fence else text
     start, end = payload.find("{"), payload.rfind("}")
     if start == -1 or end == -1:
         raise ValueError(f"模型输出中未找到 JSON 对象：{text[:200]}")
-    return json.loads(payload[start : end + 1])
+    raw = payload[start : end + 1]
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return json.loads(raw, strict=False)
 
 
-def chat_json(system: str, user: str, temperature: float = 0.2) -> dict[str, Any]:
+def chat_json(
+    system: str,
+    user: str,
+    temperature: float = 0.2,
+    *,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
     """同步调用，要求模型返回 JSON 对象。
 
     优先走 response_format=json_object；若端点不支持则降级为普通调用并正则提取。
+    默认显式传递足够的 max_tokens，避免长 Markdown JSON 响应被默认上限截断。
     """
     if _provider() == "echo":
         return _echo_json(system, user)
+    eff_max_tokens = max_tokens if max_tokens is not None else _default_json_max_tokens()
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
@@ -100,16 +137,63 @@ def chat_json(system: str, user: str, temperature: float = 0.2) -> dict[str, Any
                 model=llm_model,
                 messages=messages,
                 temperature=temperature,
+                max_tokens=eff_max_tokens,
                 response_format={"type": "json_object"},
             )
-            return _extract_json(completion.choices[0].message.content or "")
         except APIError:
-            completion = client.chat.completions.create(
-                model=llm_model,
-                messages=messages,
-                temperature=temperature,
-            )
-            return _extract_json(completion.choices[0].message.content or "")
+            try:
+                completion = client.chat.completions.create(
+                    model=llm_model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=eff_max_tokens,
+                )
+            except APIError as exc:
+                if "max_tokens" in str(exc).lower():
+                    completion = client.chat.completions.create(
+                        model=llm_model,
+                        messages=messages,
+                        temperature=temperature,
+                    )
+                else:
+                    raise
+    choice = completion.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise ValueError("模型输出达到长度上限，JSON 被截断。")
+    return _extract_json(choice.message.content or "")
+
+
+def chat_text_sync(
+    system: str, user: str, temperature: float = 0.2, *, max_tokens: int | None = None
+) -> str:
+    """同步调用，返回纯文本/Markdown 响应。"""
+    if _provider() == "echo":
+        first_line = next((ln.strip() for ln in user.splitlines() if ln.strip()), "Echo")
+        return f"Echo summary: {first_line.lstrip('# ').strip()[:120]}"
+    kwargs: dict[str, Any] = {
+        "model": llm_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": temperature,
+    }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    with sync_client() as client:
+        try:
+            completion = client.chat.completions.create(**kwargs)
+        except APIError as exc:
+            if "max_tokens" in str(exc).lower() and "max_tokens" in kwargs:
+                kwargs.pop("max_tokens", None)
+                completion = client.chat.completions.create(**kwargs)
+            else:
+                raise
+    choice = completion.choices[0]
+    content = (choice.message.content or "").strip()
+    if not content:
+        raise ValueError("模型未返回文本内容。")
+    return content
 
 
 async def chat_text(

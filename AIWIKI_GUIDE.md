@@ -1,110 +1,107 @@
-# AIWiki 使用说明
+# AIWiki 使用手册（渐进式披露版）
 
-**AIWiki** 是一个以 **Obsidian 为 UI**、**本地 Markdown + Git 为唯一事实源** 的 **Agent-Native 本地 Wiki / 知识库 / 笔记系统**。核心包仅提供极简纯核心原语（CLI + 9 工具薄 MCP + 幂等守护进程）；所有外部导入/导出工作流统一收敛于 `skills/` 目录下的单一便携 Skill 实现。
+**AIWiki** 是一个以 **Obsidian 自由目录 Markdown 为唯一数据源** 的本地知识库工具，采用 **三级渐进式披露（L1 全局摘要 / L2 文档骨架与 H3 摘要 / L3 按需章节原文）+ Git 自动触发**，无需常驻守护进程、无需外部向量数据库、无需预设 `wiki/zone` 分区。
 
 ---
 
-## 1. 安装与环境准备
-
-### 1.1 安装 `aiwiki` 命令
-
-安装后可直接在终端使用 `aiwiki` 和 `aiwiki-mcp` 命令（无需再敲 `python -m aiwiki.cli`）：
+## 1. 安装与配置
 
 ```bash
 cd /Users/bytedance/code/mem0
-# 核心轻量安装；如需运行 PDF Skill，加装可选依赖 [pdf]
-pip install -e ".[watch,docs,pdf]"
+# 核心安装（如需 PDF 解析导入脚本，附加 [pdf]）
+pip install -e ".[pdf]"
 aiwiki --help
 
-# 安装便携 Import/Export Skills（软链到 ~/.agents/skills/ 或 ~/.claude/skills/）
-ln -s /Users/bytedance/code/mem0/skills/aiwiki-* ~/.agents/skills/
+# 软链便携 Skills 到 Agent 技能目录（按需）
+ln -sf /Users/bytedance/code/mem0/skills/aiwiki-* ~/.agents/skills/
 ```
 
-### 1.2 配置 `.env` 与默认 Vault
+在 `.env` 中配置 OpenAI 兼容模型与向量端点：
+```dotenv
+BASE_URL=https://...
+API_KEY=sk-...
+LLM_MODEL=...
+EMBED_MODEL=...
+EMBED_DIMS=2048
+```
 
-1. 项目根目录 `.env` 配置 OpenAI 兼容对话与嵌入模型：`BASE_URL`、`API_KEY`、`LLM_MODEL`、`EMBED_MODEL`、`EMBED_DIMS`。
-2. 设置默认 Vault 路径（设置后**所有命令均不必每次传 `-o`**，需要切换时仍可用 `-o <path>` 覆盖；若未设置环境变量，也会自动向上探测包含 `.aiwiki/` 的目录）：
-
+设置默认 Vault 路径（设置后所有命令无需传 `-o`；未设置时也会自动向上探测含 `.aiwiki/` 的目录）：
 ```bash
 export AIWIKI_VAULT=~/my_vault
 ```
-
-> 离线开发/测试开关（可选）：`AIWIKI_EMBED_PROVIDER=hash`、`AIWIKI_LLM_PROVIDER=echo`、`AIWIKI_QDRANT_PATH`。
+> 离线测试模式：`AIWIKI_LLM_PROVIDER=echo`、`AIWIKI_EMBED_PROVIDER=hash`。
 
 ---
 
-## 2. 快速开始
+## 2. 快速上手：三级渐进式披露工作流
 
 ```bash
-# 1. 初始化 Vault（目录、Obsidian 四色图谱、多图等高 CSS、Git）并自动拉起后台守护进程
-aiwiki init
+# 1. 初始化 Obsidian Vault（自动配置附件目录、多图 CSS、.gitignore 与 Git Hooks）
+aiwiki init -o ~/my_vault
 
-# 2. 写入文档与归档附件（PDF / 飞书 / 网页 / Mem0 导入由 skills/ 中对应便携 Skill 编排调用以下原语）
-aiwiki media put ./diagram.png --bucket flash-attn --json
-aiwiki write --zone notes --slug flash-attn-note --file ./note.md --json
+# 2. 写入任意自由路径的 Markdown（默认增量生成 L2/L1 摘要存入 SQLite，不污染 docs/）
+aiwiki media put ./arch.png --bucket flash-attn --json
+aiwiki write papers/flash-attention.md --file ./note.md --json
 
-# 3. 搜索与读取（支持 CLI --json 与 MCP，只读检索不阻塞于后台写任务）
-aiwiki search "FlashAttention 如何减少 HBM 访存" -m hybrid --scope all --json
-aiwiki read wiki/topics/attention.md --section "分块 softmax" --json
-aiwiki links wiki/topics/attention.md --hops 1 --json
+# 3. 手改 Obsidian 笔记后：直接 git commit（post-commit 钩子会自动并行增量更新 SQLite 摘要库）
+#    或手动运行并行增量索引：
+aiwiki index -w 6
 
-# 4. 知识沉淀、健康体检与视频分镜渲染
-aiwiki sync --explain
-aiwiki fuse --explain
-aiwiki weave
-aiwiki lint --fix-links
-aiwiki video lint docs/exports/video/demo.md --json
+# 4. 查看与渐进式披露三步读取：
+#    [一级 L1] 查看全局摘要目录或执行向量 + BM25 混合检索
+aiwiki catalog
+aiwiki search "FlashAttention 分块 softmax 与 HBM 访存" -k 5
 
-# 5. Obsidian 本地阅读（四色 Graph View）或 MkDocs 静态站预览
-aiwiki vault
-aiwiki serve
+#    [二级 L2] 查看目标文档完整标题树 + H3 折叠摘要 + 各节行号与字数预算
+aiwiki outline papers/flash-attention.md
+
+#    [三级 L3] 按唯一章节路径或行号区间精读原始 Markdown
+aiwiki read papers/flash-attention.md --section "Forward计算 > 内层计算"
+aiwiki read papers/flash-attention.md --lines 42-108
 ```
 
 ---
 
-## 3. 对外接口一览
+## 3. 核心 CLI 命令一览
 
-### 3.1 核心 CLI 命令一览
-
-| 命令 | 常用写法 | 说明 |
+| 命令 | 用法示例 | 说明 |
 |---|---|---|
-| **初始化与浏览** | `aiwiki init [-o <vault>] [--no-daemon]`<br>`aiwiki vault` / `aiwiki serve` | 初始化统一 Vault（自动拉起 `aiwiki-daemon`）、在 Obsidian 打开或启动 MkDocs 预览 |
-| **搜索与读取** | `aiwiki search <query> [-m hybrid\|semantic\|keyword] [--scope wiki\|notes\|sources\|all] [-k 5] [--json]`<br>`aiwiki read <path> [--section <h2-title>] [--json]`<br>`aiwiki links <path> [--hops 1] [--direction both\|out\|in] [--json]` | 混合 RAG 检索（`all` 模式 `wiki/` 默认 `1.15x` 加权）、按章节精读与 1-hop 邻域展开 |
-| **写入与归档原语** | `aiwiki write -z <zone> -s <slug> [-f <file> \| --content "..."] [--patch] [--json]`<br>`aiwiki media put <path-or-url> -b <bucket> [--json]` | 规范化写入/Patch Markdown、SHA-256 去重归档附件（供所有便携 Skills 统一调用） |
-| **一致性与沉淀** | `aiwiki sync [--full] [--dry-run] [--explain] [--json]`<br>`aiwiki fuse [--dry-run] [--explain] [--json]`<br>`aiwiki weave [--no-extract] [--no-autolink] [--dry-run] [--json]`<br>`aiwiki lint [--fix-links] [--semantic] [--json]` | 快轨四级同步、慢轨专题融合、五阶段词条织网与健康审计 |
-| **视频分镜渲染** | `aiwiki video <lint\|compile\|preview\|render> <script.md>` | 视频分镜脚本确定性校验、Remotion 资源包编译、Studio 预览与 MP4 渲染 |
-| **守护进程运维** | `aiwiki daemon <status\|start\|stop\|restart\|logs>` | 查看/管理后台幂等守护进程（PID、Watchdog 状态、`pending_impacts`、日志） |
-
-### 3.2 便携 Import / Export Skills（`skills/` 单一实现）
-
-全部导入/导出工作流收敛在仓库 `skills/` 目录下，通过软链接共享 `skills/markdown-spec.md`：
-
-- **导入**：`aiwiki-import-pdf`（内置 `scripts/parse_pdf.py`，需 `pip install -e ".[pdf]"`）、`aiwiki-import-feishu`、`aiwiki-import-web`、`aiwiki-import-mem0`
-- **导出**：`aiwiki-export-feishu`、`aiwiki-export-video`
-
-安装方式：`ln -s <repo>/skills/aiwiki-* ~/.agents/skills/`（或 `~/.claude/skills/`）。
+| **初始化** | `aiwiki init [-o <vault>] [--no-hooks]` | 初始化 `docs/`、`docs/attachments/`、SQLite 摘要库、Obsidian 多图 CSS 与 Git Hooks |
+| **并行索引** | `aiwiki index [-w 6] [--full] [-p <path>] [--dry-run] [--json]` | 按文档并行执行 `L3 → smart L2 → L1` 级联更新，摘要与向量存入 `.aiwiki/index.db` |
+| **全局目录 (L1)** | `aiwiki catalog [-p <dir>] [--markdown] [--json]` | 从 SQLite 查看全部文档的 L1 摘要、路径与章节规模（不在 `docs/` 下生成冗余文件） |
+| **一级检索 (L1)** | `aiwiki search <query> [-m hybrid\|semantic\|keyword] [-p <dir>] [-k 5] [--json]` | 仅对 SQLite 中的 L1 全文摘要执行向量 + BM25 混合检索，快速定位目标文档路径 |
+| **二级大纲 (L2)** | `aiwiki outline <path> [--auto-index] [--json]` | 输出文档完整标题结构，H3 及以下（与超长无 H3 章节）折叠为摘要并标注寻址路径与字数 |
+| **三级精读 (L3)** | `aiwiki read <path> [-s "H2 > H3"] [-l START-END] [--json]` | 按层级路径、行号区间或整篇读取原始 `.md` 内容（重名小节自动提示候选路径） |
+| **规范写入** | `aiwiki write <path> [-f <file> \| --content "..."] [--patch] [--no-index] [--json]` | 写入/局部更新任意相对路径 Markdown，自动规范化公式并增量刷新摘要 |
+| **附件归档** | `aiwiki media put <path-or-url> -b <bucket> [--json]` | 下载或复制图片/PDF 至 `docs/attachments/<bucket>/`（SHA-256 去重） |
+| **健康检查** | `aiwiki lint [--fix-links] [--json]` | 检查断链、缺失附件与表格非法图片语法（`--fix-links` 自动修复唯一匹配断链） |
+| **Git 钩子** | `aiwiki hooks <install\|uninstall\|status>` | 管理 `post-commit` / `post-merge` / `post-checkout` 零侵入自动索引钩子 |
+| **会话启动注入** | `aiwiki hooks install-agent -o <vault> [-t agy-global\|claude-global]`<br>`aiwiki session-start -o <vault> [-f agy\|claude\|plain]` | 在 Agent 新会话启动（`SessionStart`）时动态注入知识库路径、馆藏标签雷达与 L1/L2/L3 命令用法 |
+| **打开知识库** | `aiwiki vault` | 在 Obsidian 中直接打开 `docs/` 目录 |
 
 ---
 
-## 4. MCP Server 接入
+## 4. SessionStart 自动提醒配置（解决仅靠 Skill 触发率不足）
 
-安装后直接运行 `aiwiki-mcp`（stdio 协议，默认读取 `AIWIKI_VAULT` / `AIWIKI_VAULT_ROOT`）：
+仅靠 `SKILL.md` 的静态描述时，LLM 不知道你的知识库里具体有哪些主题，遇到专业问题容易直接凭自身记忆作答而不去查库。通过安装 **`SessionStart` 生命周期钩子**，每次开启新会话时会自动从 `.aiwiki/index.db` 毫秒级提取 ~200 tokens 的**馆藏雷达（目录分布 + 高频标签 + 代表标题）+ 绑定绝对路径的 L1/L2/L3 调用命令**注入上下文：
 
 ```bash
-AIWIKI_VAULT=~/my_vault aiwiki-mcp
-```
+# Antigravity 本机全局生效（写入 ~/.gemini/config/hooks.json，任意项目目录开新对话都会自动感知知识库）
+aiwiki hooks install-agent -o ~/my_vault --target agy-global
 
-暴露 9 个纯核心薄封装工具（全部经 `ensure_daemon()` 转发至本地 `aiwiki-daemon`，外部源导入导出彻底收敛至 `skills/` 便携 Skill）：
-`wiki_search`、`wiki_read`、`wiki_links`、`wiki_write`、`wiki_media_put`、`wiki_sync`、`wiki_fuse`、`wiki_weave`、`wiki_lint`。
+# Claude Code 本机全局生效（写入 ~/.claude/settings.json）
+aiwiki hooks install-agent -o ~/my_vault --target claude-global
+
+# 若使用不支持 SessionStart Hook 的工具（如 Codex / Cursor），可导出纯文本贴入全局 AGENTS.md：
+aiwiki session-start -o ~/my_vault --format plain
+```
 
 ---
 
-## 5. 测试与开发验证
+## 5. 便携 Skills 一览（`skills/`）
 
-```bash
-# 核心单元与集成测试（全部离线零网络）
-/Users/bytedance/miniconda3/bin/python -m pytest tests/ --ignore=tests/e2e --ignore=tests/test_video_export.py --ignore=tests/test_cli_video_export.py --cov=aiwiki --cov-report=term-missing
-
-# 端到端测试（真实 CLI + 自动拉起 Daemon + 真实 Qdrant/SQLite，零网络）
-/Users/bytedance/miniconda3/bin/python -m pytest tests/e2e -m e2e -v
-```
+- `aiwiki-read`：引导 Agent 按 **L1 (`search` / `catalog.md`) → L2 (`outline`) → L3 (`read --section`)** 按需加载知识库；
+- `aiwiki-import-pdf`：PDF 论文去噪解析（剥离参考文献/附录、提取配图）与中文四段式深度精读导入；
+- `aiwiki-import-feishu`：飞书文档/云空间目录单篇高速转换（白板自动裁边、富表格保留）与多 Agent 并行批量导入（`--no-index` + 汇总 `aiwiki index`）；
+- `aiwiki-import-web`：网页技术文章清洗、配图本地化与规范导入；
+- `aiwiki-export-feishu`：单篇高保真导出或基于渐进式披露的多篇主题合成导出至飞书文档（回写 `feishu_doc_token` 支持原地更新）。
