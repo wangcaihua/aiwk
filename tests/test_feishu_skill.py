@@ -108,7 +108,7 @@ def test_import_feishu_doc_offline_concurrent_media_and_dedup(
 
 
 def test_pre_code_blocks_lang_normalization_stripping_and_no_broken_links() -> None:
-    from aiwiki.parser import _extract_links
+    from aiwiki.parsing import extract_links
 
     mod = _load_module()
     xml = (
@@ -139,7 +139,7 @@ def test_pre_code_blocks_lang_normalization_stripping_and_no_broken_links() -> N
     assert "*cudaFreeHost*" not in md
     assert "  \n" not in md
     # Verify [managed_ptr](void*) inside fenced code is NOT parsed as a Markdown link
-    assert _extract_links(md) == []
+    assert extract_links(md) == []
 
 
 def test_untagged_and_plaintext_code_smart_language_inference() -> None:
@@ -642,3 +642,643 @@ def test_reimport_vault_feishu_docs_preserves_tags_aliases_and_skips_non_feishu(
     assert "kv-cache" in updated
     assert "| line1<br>line2 | new |" in updated
     assert (sources_dir / "paper-unrelated.md").read_text(encoding="utf-8").endswith("# Paper\n")
+
+
+# ---------------------------------------------------------------------------
+# Expanded coverage for feishu_lib/* and import_feishu.py
+# ---------------------------------------------------------------------------
+
+
+def test_lark_client_env_run_json_token_and_download_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import feishu_lib.lark_client as lc
+
+    _load_module()  # ensure sys.path includes feishu_lib
+
+    monkeypatch.delenv("LARK_CLI_NO_PROXY", raising=False)
+    env = lc._lark_env()
+    assert env["LARK_CLI_NO_PROXY"] == "1"
+    assert env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] == "1"
+
+    # run_lark_json: success with noise prefix before JSON
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout='notice line\n{"ok": true, "data": {"x": 1}}\n', stderr=""
+        ),
+    )
+    assert lc.run_lark_json(["docs", "+fetch"]) == {"ok": True, "data": {"x": 1}}
+
+    # run_lark_json: non-zero exit code
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, stdout="", stderr="auth failed"),
+    )
+    with pytest.raises(RuntimeError, match="lark-cli failed"):
+        lc.run_lark_json(["docs"])
+
+    # run_lark_json: non-JSON stdout
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="plain text only", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="non-JSON"):
+        lc.run_lark_json(["docs"])
+
+    # run_lark_json: ok=false
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout='{"ok": false, "error": "permission denied"}', stderr=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="lark-cli error"):
+        lc.run_lark_json(["docs"])
+
+    # extract_doc_token variations
+    assert lc.extract_doc_token("doxcnPlain99") == "doxcnPlain99"
+    assert lc.extract_doc_token("https://feishu.cn/wiki/wikcnAbc123/") == "wikcnAbc123"
+    assert lc.extract_doc_token("https://example.com/custom/tokXYZ/") == "tokXYZ"
+    assert lc.extract_doc_token("https://example.com") == "https://example.com"
+
+    # download_media_item: fallback glob in tmp_dir & missing file error & sanitized cache hit
+    dl_tmp = tmp_path / "dl_tmp"
+    dl_tmp.mkdir()
+    bucket_dir = tmp_path / "att" / "feishu-test"
+
+    def fake_dl_glob(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        out_prefix = Path(args[args.index("--output") + 1])
+        (out_prefix.parent / f"{out_prefix.name}.png").write_bytes(b"globbed-png")
+        return {"ok": True, "data": {}}
+
+    tok, rel = lc.download_media_item(
+        "tok:special", "media", 1, dl_tmp, bucket_dir, "feishu-test", run_lark_fn=fake_dl_glob
+    )
+    assert tok == "tok:special"
+    assert rel.startswith("../attachments/feishu-test/")
+
+    # Cache hit via sanitized prefix (tok:spec -> tok-spec)
+    _, rel_cached = lc.download_media_item(
+        "tok:special",
+        "media",
+        1,
+        dl_tmp,
+        bucket_dir,
+        "feishu-test",
+        run_lark_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should hit cache")),
+    )
+    assert rel_cached == rel
+
+    # Missing file error when lark returns no saved_path and nothing in tmp_dir
+    with pytest.raises(RuntimeError, match="Downloaded file not found"):
+        lc.download_media_item(
+            "tokMissing",
+            "media",
+            2,
+            dl_tmp,
+            bucket_dir,
+            "feishu-test",
+            run_lark_fn=lambda *a, **kw: {"ok": True, "data": {}},
+        )
+
+
+def test_whiteboard_edge_cases_formats_and_vault_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    from PIL import Image, ImageDraw
+    import feishu_lib.whiteboard as wb
+
+    _load_module()
+
+    # Non-existent / corrupt image returns trimmed=False
+    assert wb.trim_whiteboard_whitespace(tmp_path / "missing.png") == {"trimmed": False}
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"not-an-image")
+    assert wb.trim_whiteboard_whitespace(corrupt) == {"trimmed": False}
+
+    # Zero-width/empty or blank canvas (bbox is None)
+    blank = tmp_path / "blank.png"
+    Image.new("RGB", (200, 200), (255, 255, 255)).save(blank, format="PNG")
+    res_blank = wb.trim_whiteboard_whitespace(blank)
+    assert res_blank == {"trimmed": False, "old_size": [200, 200], "new_size": [200, 200]}
+
+    # RGBA transparent PNG + PNG save path
+    rgba_path = tmp_path / "trans.png"
+    rgba = Image.new("RGBA", (800, 800), (0, 0, 0, 0))
+    ImageDraw.Draw(rgba).rectangle([200, 200, 320, 320], fill=(20, 90, 200, 255))
+    rgba.save(rgba_path, format="PNG")
+    res_rgba = wb.trim_whiteboard_whitespace(rgba_path, padding=16)
+    assert res_rgba["trimmed"] is True
+
+    # WEBP save path & palette transparency ('P' mode)
+    webp_path = tmp_path / "diagram.webp"
+    pal = Image.new("P", (800, 800), 0)
+    pal.putpalette([255, 255, 255, 10, 80, 160] + [0] * (254 * 3))
+    pal.info["transparency"] = 0
+    ImageDraw.Draw(pal).rectangle([200, 200, 320, 320], fill=1)
+    pal.save(webp_path, format="WEBP")
+    res_webp = wb.trim_whiteboard_whitespace(webp_path, padding=16)
+    assert res_webp["trimmed"] is True
+
+    # Unknown extension save fallback (e.g., .bmp) + median corner color (<2 identical among 3)
+    bmp_path = tmp_path / "img.bmp"
+    bmp = Image.new("RGB", (400, 400), (250, 250, 250))
+    bmp.putpixel((0, 0), (251, 250, 250))
+    bmp.putpixel((399, 0), (252, 250, 250))
+    bmp.putpixel((0, 399), (253, 250, 250))
+    bmp.putpixel((399, 399), (10, 10, 10))
+    ImageDraw.Draw(bmp).rectangle([100, 100, 160, 160], fill=(10, 20, 200))
+    bmp.save(bmp_path, format="BMP")
+    assert wb.trim_whiteboard_whitespace(bmp_path, padding=10, bg_tolerance=6)["trimmed"] is True
+
+    # <3 matching corners fallback to (255, 255, 255)
+    diff_corners = Image.new("RGB", (20, 20), (255, 255, 255))
+    diff_corners.putpixel((0, 0), (0, 0, 0))
+    diff_corners.putpixel((19, 0), (100, 0, 0))
+    diff_corners.putpixel((0, 19), (0, 100, 0))
+    diff_corners.putpixel((19, 19), (0, 0, 100))
+    assert wb._detect_corner_bg_color(diff_corners, 6) == (255, 255, 255)
+
+    # PIL ImportError branch
+    real_import = builtins.__import__
+
+    def no_pil_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("no PIL")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_pil_import)
+    assert wb.trim_whiteboard_whitespace(rgba_path) == {"trimmed": False}
+    monkeypatch.undo()
+
+    # trim_vault_whiteboards: missing attachments dir
+    empty_vault = tmp_path / "empty_vault"
+    empty_vault.mkdir()
+    assert wb.trim_vault_whiteboards(empty_vault)["discovered_count"] == 0
+
+    # trim_vault_whiteboards: URL-encoded filename linked via ![白板](<...> "title") without whiteboard- prefix
+    # plus non-sha8 whiteboard image (not renamed) and already-tight skipped image
+    vault = tmp_path / "wb_vault"
+    att_bucket = vault / "docs" / "attachments" / "feishu-wb2"
+    notes_dir = vault / "docs" / "notes"
+    att_bucket.mkdir(parents=True)
+    notes_dir.mkdir(parents=True)
+
+    enc_img = att_bucket / "my diagram-1234abcd.png"
+    c1 = Image.new("RGB", (1000, 1000), (255, 255, 255))
+    ImageDraw.Draw(c1).rectangle([300, 300, 500, 450], fill=(40, 100, 200))
+    c1.save(enc_img, format="PNG")
+
+    no_sha = att_bucket / "whiteboard-custom.png"
+    c1.save(no_sha, format="PNG")
+
+    tight = att_bucket / "whiteboard-tight-aabbccdd.png"
+    c2 = Image.new("RGB", (120, 120), (255, 255, 255))
+    ImageDraw.Draw(c2).rectangle([20, 20, 100, 100], fill=(40, 100, 200))
+    c2.save(tight, format="PNG")
+
+    md_note = notes_dir / "wb-note.md"
+    md_note.write_text(
+        "# WB\n\n"
+        '![白板](<../attachments/feishu-wb2/my%20diagram-1234abcd.png> "title")\n'
+        "![whiteboard](../not_in_attachments/outside.png)\n"
+        "![other](../attachments/feishu-wb2/other.png)\n"
+        "![whiteboard](https://example.com/x.png)\n",
+        encoding="utf-8",
+    )
+    (notes_dir / "unrelated-note.md").write_text("# Unrelated\n\nNo whiteboard links.\n", encoding="utf-8")
+
+    res = wb.trim_vault_whiteboards(vault, padding=20)
+    assert res["discovered_count"] == 3
+    assert res["trimmed_count"] == 2
+    assert res["skipped_count"] == 1
+    assert res["updated_markdown_files"] == ["docs/notes/wb-note.md"]
+    assert "%20" in md_note.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(wb, "sha256_bytes", lambda _b: "aabbccdd00000000")
+    assert wb._rename_trimmed_whiteboard(tight, att_bucket.parent, []) == tight
+
+
+def test_xml_code_inline_lists_tables_and_converter_branches() -> None:
+    import xml.etree.ElementTree as ET
+    import feishu_lib.code_blocks as cb
+    import feishu_lib.xml_converter as xc
+    import feishu_lib.xml_inline_and_lists as xil
+    import feishu_lib.xml_tables as xt
+
+    _load_module()
+
+    # code_blocks.py coverage
+    el_div = ET.fromstring('<pre><code class="language-rust">\n\n<div>fn main() {}</div><div>let x = 1;</div>\n\n</code></pre>')
+    assert cb.extract_element_raw_lang(el_div) == "rust"
+    assert cb.extract_code_text(el_div) == "fn main() {}\nlet x = 1;"
+    assert cb.extract_element_raw_lang(ET.fromstring('<pre><code lang="python">x=1</code></pre>')) == "python"
+    assert cb.infer_code_lang("") == "text"
+    assert cb.infer_code_lang("class Foo:\n    pass") == "python"
+    assert cb.normalize_code_lang("!!!", "int main() { return 0; }") == "text"
+    assert cb.normalize_code_lang("CustomLang!", "") == "customlang"
+    assert cb.format_fenced_code("", raw_lang="python", caption="Empty Example") == "**Empty Example**\n```python\n```"
+    assert "**Cap \\| 1 &lt; 2**" in cb.format_table_code_block("x = 1", raw_lang="py", caption="Cap | 1 < 2")
+    assert cb.format_inline_code_span("") == ""
+    assert cb.format_inline_code_span(" `x` ") == "``  `x`  ``"
+
+    p_non_code = ET.fromstring("<p><a>x</a></p>")
+    assert cb.try_format_multiline_code_paragraph(p_non_code) is None
+    p_tail = ET.fromstring("<p><code>a</code>tail</p>")
+    assert cb.try_format_multiline_code_paragraph(p_tail) is None
+    p_single = ET.fromstring("<p><code>single_line</code></p>")
+    assert cb.try_format_multiline_code_paragraph(p_single) is None
+    assert cb.try_format_multiline_code_in_table(p_single) is None
+
+    # Comprehensive XML -> Markdown covering top-level & nested containers, tables, grids, callouts, blockquotes, lists
+    xml = (
+        "<title></title>"
+        "<h2>Sub Heading</h2>"
+        '<callout emoji="⚡">Inline callout text</callout>'
+        '<callout emoji="🔥"></callout>'
+        "<blockquote><p>Quoted line 1</p><p>Quoted line 2</p></blockquote>"
+        "<blockquote>Simple inline quote</blockquote>"
+        '<checkbox done="true">Done task</checkbox>'
+        '<checkbox done="false"></checkbox>'
+        "<hr/>"
+        "<unknown>Fallback text</unknown>"
+        '<p>Inline <b>  </b> <i> </i> <a href="https://example.com">Link</a> <code></code> '
+        '<code>line1<br/>line2</code> <pre lang="py">x=1</pre> '
+        '<img src="img1" alt="inline_img"/> <whiteboard token="wb1"/> <span>spanned</span></p>'
+        "<p></p>"
+        "<ol>"
+        "<li></li>"
+        "<li><code>a = 1<br/>b = 2</code></li>"
+        "<li><ul><li>sub</li></ul> inline <b>after</b></li>"
+        '<li>Lead text<code lang="">single</code> <code lang="py">print(1)</code>tail<ul><li>Nested bullet</li></ul></li>'
+        "</ol>"
+        "<grid/>"
+        '<grid cols="2">'
+        '<column><img src="img1" alt="a"/></column>'
+        '<column><img src="img1" alt="b"/></column>'
+        "</grid>"
+        '<grid cols="2">'
+        '<column><pre lang="py"><code>print(1)</code></pre></column>'
+        '<column><callout emoji="💡">In grid</callout><callout></callout></column>'
+        "</grid>"
+        "<table><tr><unknown/><td/></tr><tr></tr></table>"
+        "<table>"
+        "<thead><tr><th>H1</th><th>H2</th></tr></thead>"
+        "<tfoot><tr><td>F1</td><td>F2</td></tr></tfoot>"
+        "<tbody>"
+        "<tr>"
+        "<td>"
+        '<p>inline code in p <code>m1<br/>m2</code> <pre lang="py">p=1</pre></p>'
+        'lead <b>b</b> <code>m1<br/>m2</code> <pre lang="py">p=1</pre> <p>para</p> <custom>blk</custom> tail'
+        '<callout emoji="">Inline empty emoji callout</callout>'
+        '<callout emoji="💡"><p>Inside cell</p></callout>'
+        "<blockquote><p>Cell quote</p></blockquote>"
+        "<blockquote>Plain cell quote</blockquote>"
+        '<grid cols="2"><column><p>G1</p></column><column><img src="img1" alt="g"/></column></grid>'
+        "<table><tr><td>N1</td><td>N2</td></tr><tr></tr></table>"
+        "</td>"
+        "<td>"
+        "<h3>Cell H3</h3><hr/>"
+        '<whiteboard token="wb1"/>'
+        '<pre lang="py" caption="Cap|1"><code>a = 1<br/>b = 2</code></pre>'
+        "<ul>"
+        '<checkbox done="true">CB inside UL</checkbox>'
+        "<ul><li>Sub item</li></ul>"
+        '<li done="false">Checked li</li>'
+        "<li><code>p1<br/>p2</code></li>"
+        "<li><p></p></li>"
+        "<li><ul><li>Only nested</li></ul></li>"
+        '<li><b>bold</b> <checkbox done="true">Nested CB</checkbox></li>'
+        '<li>Lead<ul><li>Sub</li></ul><pre lang="py"><code>z = 3</code></pre>After</li>'
+        "</ul>"
+        "</td>"
+        "</tr>"
+        "<tr><td><code>cell_m1<br/>cell_m2</code></td><td><p><latex>a<br/>b</latex></p></td></tr>"
+        "</tbody>"
+        "</table>"
+    )
+    title, md = xc.convert_feishu_xml_to_markdown(
+        xml,
+        doc_token="doxcnAll01",
+        source_url="https://feishu.cn/docx/doxcnAll01",
+        img_map={"img1": "a.png", "wb1": "wb.png"},
+        fallback_title="Fallback Title",
+    )
+    assert title == "Fallback Title"
+    assert "# Fallback Title" in md
+    assert "> [!NOTE] ⚡\n> Inline callout text" in md
+    assert "> Quoted line 1\n> Quoted line 2" in md
+    assert "> Simple inline quote" in md
+    assert "- [x] Done task" in md
+    assert "- [ ] " in md or "- [ ]" in md
+    assert "---" in md
+    assert "[Link](https://example.com)" in md
+    assert "N1 / N2" in md
+    assert "**Cell H3**" in md
+    assert "![白板](wb.png)" in md
+    assert "☑ CB inside UL" in md
+    assert "☐ Checked li" in md
+
+    # Empty table returns "" and table with empty rows returns ""
+    assert xt.render_table_element(ET.fromstring("<table/>"), {}) == ""
+    assert xt.render_table_element(ET.fromstring("<table><tr></tr></table>"), {}) == ""
+
+    # Empty xml_content triggers fallback title insertion
+    _, empty_md = xc.convert_feishu_xml_to_markdown(
+        "", doc_token="doxEmpty", source_url="https://feishu.cn/docx/doxEmpty", img_map={}, fallback_title="Empty Doc"
+    )
+    assert "# Empty Doc" in empty_md
+
+    # render_list_element with default render_block_fn=None
+    assert xil.render_list_element(ET.fromstring("<ul><li><p>Item</p></li></ul>"), {}) == ["- Item"]
+
+    # count_markdown_tables ignores fenced code blocks
+    md_with_fenced_table = (
+        "---\ntitle: T\n---\n\n"
+        "```markdown\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```\n\n"
+        "| Real | Table |\n| --- | --- |\n| x | y |\n"
+    )
+    assert xc.count_markdown_tables(md_with_fenced_table) == 1
+
+    # render_markdown_with_frontmatter
+    merged = xc.render_markdown_with_frontmatter(
+        md_with_fenced_table, preserved_aliases=["A1"], preserved_tags=["t1"]
+    )
+    assert "A1" in merged and "t1" in merged
+
+    # Test single_block_element callout/blockquote/table/grid/unknown directly
+    assert xc.render_single_block_element(ET.fromstring("<checkbox>Task</checkbox>"), {}) == ["- [ ] Task"]
+    assert xc.render_single_block_element(ET.fromstring("<hr/>"), {}) == ["---"]
+    assert xc.render_single_block_element(ET.fromstring("<h3>H3</h3>"), {}) == ["#### H3"]
+    assert xc.render_single_block_element(ET.fromstring("<grid><column><p>X</p></column></grid>"), {}) == ["X"]
+    assert xc.render_single_block_element(ET.fromstring("<custom>hi</custom>"), {}) == ["hi"]
+
+
+def test_import_feishu_reimport_errors_and_cli_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    mod = _load_module()
+
+    # _resolve_feishu_dirs with out_dir and without vault_root
+    w1, b1 = mod._resolve_feishu_dirs("feishu-x", None, tmp_path / "custom_out")
+    assert w1 == (tmp_path / "custom_out").resolve()
+    assert b1 == w1 / "attachments" / "feishu-x"
+    w2, b2 = mod._resolve_feishu_dirs("feishu-x", None, None)
+    assert "aiwiki-feishu-x" in str(w2)
+
+    # reimport_vault_feishu_docs on empty/missing vault
+    empty_v = tmp_path / "empty_v"
+    empty_v.mkdir()
+    res_empty = mod.reimport_vault_feishu_docs(empty_v)
+    assert res_empty["reimported_count"] == 0
+
+    # reimport_vault_feishu_docs isolates per-doc exception into "failed"
+    vault = tmp_path / "reimport_v"
+    sources = vault / "docs" / "sources"
+    sources.mkdir(parents=True)
+    (vault / "docs" / "catalog.md").write_text("---\nfeishu_doc_token: skip\n---\n", encoding="utf-8")
+    (sources / "ok.md").write_text(
+        "---\ntitle: OK\nkind: feishu\nsource_url: https://feishu.cn/docx/doxcnOK\n---\n\n# OK\n",
+        encoding="utf-8",
+    )
+    (sources / "fail.md").write_text(
+        "---\ntitle: Fail\nkind: feishu\nsource_url: https://feishu.cn/docx/doxcnFAIL\n---\n\n# Fail\n",
+        encoding="utf-8",
+    )
+
+    def fake_lark(args: list[str], timeout: float = 60.0) -> dict[str, Any]:
+        doc = args[args.index("--doc") + 1]
+        if "FAIL" in doc:
+            raise RuntimeError("fetch failed")
+        return {
+            "ok": True,
+            "data": {"document": {"document_id": "doxcnOK", "content": "<title>OK New</title><p>Hi</p>"}},
+        }
+
+    monkeypatch.setattr(mod, "_run_lark_json", fake_lark)
+    # Human-readable --reimport-vault output
+    rc = mod.main(["--reimport-vault", "--vault", str(vault)])
+    assert rc == 0
+    out_txt = capsys.readouterr().out
+    assert "Re-imported 1 Feishu docs" in out_txt
+
+    # Human-readable normal import & --trim-whiteboards output
+    rc2 = mod.main(["doxcnOK", "--vault", str(vault)])
+    assert rc2 == 0
+    assert "Prepared" in capsys.readouterr().out
+
+    rc3 = mod.main(["--trim-whiteboards", "--vault", str(vault)])
+    assert rc3 == 0
+    assert "Trimmed 0/0 whiteboard images" in capsys.readouterr().out
+
+    # Parser error branches
+    for bad_argv in (["--trim-whiteboards"], ["--reimport-vault"], []):
+        with pytest.raises(SystemExit) as se:
+            mod.main(bad_argv)
+        assert se.value.code == 2
+
+
+def test_lark_client_resilience_retries_errors_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    _load_module()  # ensure sys.path includes feishu_lib
+    import feishu_lib.lark_client as lc
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(lc.time, "sleep", lambda d: sleeps.append(d))
+    monkeypatch.setenv("AIWIKI_LARK_CLI", "custom-lark-cli")
+
+    # 1. FileNotFoundError -> immediate RuntimeError without retry
+    fnf_calls = 0
+
+    def run_fnf(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fnf_calls
+        fnf_calls += 1
+        assert args[0][0] == "custom-lark-cli"
+        raise FileNotFoundError("no such binary")
+
+    monkeypatch.setattr(subprocess, "run", run_fnf)
+    with pytest.raises(RuntimeError, match="lark-cli executable not found"):
+        lc.run_lark_json(["docs"], max_retries=3)
+    assert fnf_calls == 1
+    assert sleeps == []
+
+    # 2. TimeoutExpired -> retries and succeeds on recovery
+    sleeps.clear()
+    to_calls = 0
+
+    def run_timeout_recover(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal to_calls
+        to_calls += 1
+        if to_calls <= 2:
+            raise subprocess.TimeoutExpired(cmd=args[0], timeout=5.0)
+        return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true, "n": 2}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_timeout_recover)
+    assert lc.run_lark_json(["docs"], timeout=5.0, max_retries=2) == {"ok": True, "n": 2}
+    assert to_calls == 3
+    assert len(sleeps) == 2
+
+    # 3. TimeoutExpired -> exhausted raises RuntimeError
+    sleeps.clear()
+    to_exhaust = 0
+
+    def run_timeout_fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal to_exhaust
+        to_exhaust += 1
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=10.0)
+
+    monkeypatch.setattr(subprocess, "run", run_timeout_fail)
+    with pytest.raises(RuntimeError, match="lark-cli timed out"):
+        lc.run_lark_json(["docs"], timeout=10.0, max_retries=2)
+    assert to_exhaust == 3
+    assert len(sleeps) == 2
+
+    # 4. OSError -> retries and recovers, and raises RuntimeError on exhaustion
+    sleeps.clear()
+    os_calls = 0
+
+    def run_os_recover(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal os_calls
+        os_calls += 1
+        if os_calls == 1:
+            raise OSError("temporary EAGAIN")
+        return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_os_recover)
+    assert lc.run_lark_json(["docs"], max_retries=2) == {"ok": True}
+    assert os_calls == 2
+    assert len(sleeps) == 1
+
+    sleeps.clear()
+    os_exhaust = 0
+
+    def run_os_fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal os_exhaust
+        os_exhaust += 1
+        raise OSError("broken pipe")
+
+    monkeypatch.setattr(subprocess, "run", run_os_fail)
+    with pytest.raises(RuntimeError, match="lark-cli OS error"):
+        lc.run_lark_json(["docs"], max_retries=2)
+    assert os_exhaust == 3
+    assert len(sleeps) == 2
+
+    # 5. Transient non-zero exit (429, 99991400, 503) retries and succeeds
+    sleeps.clear()
+    nz_calls = 0
+    transient_msgs = ["429 rate limit", "99991400", "503 service unavailable"]
+
+    def run_transient_nonzero(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal nz_calls
+        nz_calls += 1
+        if nz_calls <= len(transient_msgs):
+            return subprocess.CompletedProcess(
+                args[0], 1, stdout="", stderr=transient_msgs[nz_calls - 1]
+            )
+        return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true, "recovered": true}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_transient_nonzero)
+    assert lc.run_lark_json(["docs"], max_retries=3) == {"ok": True, "recovered": True}
+    assert nz_calls == 4
+    assert len(sleeps) == 3
+
+    # Non-transient non-zero exit fails immediately without retry
+    sleeps.clear()
+    perm_nz_calls = 0
+
+    def run_perm_nonzero(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal perm_nz_calls
+        perm_nz_calls += 1
+        return subprocess.CompletedProcess(args[0], 1, stdout="", stderr="invalid document token")
+
+    monkeypatch.setattr(subprocess, "run", run_perm_nonzero)
+    with pytest.raises(RuntimeError, match="lark-cli failed"):
+        lc.run_lark_json(["docs"], max_retries=3)
+    assert perm_nz_calls == 1
+    assert sleeps == []
+
+    # 6. Transient ok=false JSON error ("frequency limit", "timed out") retries & succeeds
+    sleeps.clear()
+    okf_calls = 0
+    transient_json_errs = ['{"ok": false, "error": "frequency limit"}', '{"ok": false, "error": "timed out"}']
+
+    def run_ok_false_recover(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal okf_calls
+        okf_calls += 1
+        if okf_calls <= len(transient_json_errs):
+            return subprocess.CompletedProcess(
+                args[0], 0, stdout=transient_json_errs[okf_calls - 1], stderr=""
+            )
+        return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true, "done": 1}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run_ok_false_recover)
+    assert lc.run_lark_json(["docs"], max_retries=2) == {"ok": True, "done": 1}
+    assert okf_calls == 3
+    assert len(sleeps) == 2
+
+    # Non-transient ok=false fails immediately without retry
+    sleeps.clear()
+    perm_okf_calls = 0
+
+    def run_ok_false_perm(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal perm_okf_calls
+        perm_okf_calls += 1
+        return subprocess.CompletedProcess(
+            args[0], 0, stdout='{"ok": false, "error": "doc deleted"}', stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run_ok_false_perm)
+    with pytest.raises(RuntimeError, match="lark-cli error"):
+        lc.run_lark_json(["docs"], max_retries=3)
+    assert perm_okf_calls == 1
+    assert sleeps == []
+
+    # Exhausted transient ok=false also raises RuntimeError
+    sleeps.clear()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout='{"ok": false, "error": "frequency limit"}', stderr=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="lark-cli error"):
+        lc.run_lark_json(["docs"], max_retries=1)
+    assert len(sleeps) == 1
+
+    # 7. Malformed JSON raises RuntimeError
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="{not: valid}", stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="lark-cli returned malformed JSON"):
+        lc.run_lark_json(["docs"])
+
+    # 8. fetch_feishu_doc rejects non-dict response and normalizes non-dict document
+    with pytest.raises(RuntimeError, match="Unexpected lark-cli response type"):
+        lc.fetch_feishu_doc("doxcnBad", run_lark_fn=lambda *_a, **_kw: ["not-a-dict"])  # type: ignore[arg-type,return-value]
+
+    tok, xml, url = lc.fetch_feishu_doc(
+        "doxcnFallback",
+        run_lark_fn=lambda *_a, **_kw: {"ok": True, "data": {"document": "bad-shape"}},
+    )
+    assert tok == "doxcnFallback"
+    assert xml == ""
+    assert url == "https://feishu.cn/docx/doxcnFallback"
+
+    # 9. extract_doc_token URL with empty trailing path segment
+    assert lc.extract_doc_token("https://example.com/") == "https://example.com/"
+

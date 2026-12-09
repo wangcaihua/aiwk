@@ -413,3 +413,130 @@ def test_skills_do_not_reference_removed_cli_commands() -> None:
             assert re.search(pattern, skill_md) is None, (
                 f"{skill_name}/SKILL.md must not reference removed command `{removed_cmd}`"
             )
+
+
+# ---------------------------------------------------------------------------
+# 4. Expanded coverage for parse_pdf.py edge cases & fallbacks
+# ---------------------------------------------------------------------------
+
+
+def test_archive_pdf_url_download_and_missing_local_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_parse_pdf_module()
+    bucket_dir = tmp_path / "attachments" / "paper-url"
+
+    with pytest.raises(FileNotFoundError, match="PDF source not found"):
+        mod.archive_pdf(str(tmp_path / "missing.pdf"), bucket_dir=bucket_dir, bucket="paper-url")
+
+    monkeypatch.setattr(
+        mod,
+        "download_url_bytes",
+        lambda url, default_stem="paper", default_ext=".pdf": (b"%PDF-1.4\nfake", "arxiv-2401.pdf"),
+    )
+    archived = mod.archive_pdf("https://arxiv.org/pdf/2401.12345.pdf", bucket_dir=bucket_dir, bucket="paper-url")
+    assert archived["deduplicated"] is False
+    assert archived["filename"].startswith("arxiv-2401-")
+    assert archived["rel_path"].startswith("../attachments/paper-url/")
+    assert Path(archived["abs_path"]).is_file()
+
+
+def test_strip_trailing_sections_edge_cases_and_captions() -> None:
+    mod = _load_parse_pdf_module()
+
+    # Empty / whitespace only
+    assert mod.strip_trailing_sections("   \n") == ("   \n", [])
+    # No trailing sections
+    assert mod.strip_trailing_sections("# Title\n\nBody text.") == ("# Title\n\nBody text.", [])
+
+    # TOC dots and non-blank-preceded plain text should not trigger stripping;
+    # late secondary heading (>=50% offset) triggers stripping.
+    doc = (
+        "# Paper\n\n"
+        "References .......... 12\n"
+        "Intro line\n"
+        "References\n"
+        + ("Body paragraph with lots of content. " * 20)
+        + "\n\nAcknowledgments\n"
+        "Thanks to everyone.\n"
+    )
+    cleaned, stripped = mod.strip_trailing_sections(doc)
+    assert "References .......... 12" in cleaned
+    assert "Thanks to everyone." not in cleaned
+    assert stripped == ["Acknowledgments"]
+
+    # Captions: short-line continuation, consecutive caption not merged, >220 truncation, dedup
+    long_desc = "A" * 240
+    page_text = (
+        "Figure 1:\n"
+        "System architecture overview.\n"
+        "Figure 2:\n"
+        "Figure 3: Standalone caption.\n"
+        f"Table 1: {long_desc}\n"
+        "Figure 1:\n"
+        "System architecture overview.\n"
+    )
+    caps = mod.extract_page_captions(page_text)
+    assert "Figure 1: System architecture overview." in caps
+    assert "Figure 2:" in caps
+    assert "Figure 3: Standalone caption." in caps
+    long_caps = [c for c in caps if c.startswith("Table 1:")]
+    assert len(long_caps) == 1
+    assert len(long_caps[0]) == 220 and long_caps[0].endswith("...")
+
+
+def test_pymupdf4llm_fallback_image_errors_and_cli_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("pymupdf")
+    import pymupdf
+
+    mod = _load_parse_pdf_module()
+
+    pdf_file = tmp_path / "fallback_paper.pdf"
+    _create_synthetic_pdf(pdf_file)
+    # Add a second page reusing the exact same image to cover image dedup across pages
+    with pymupdf.open(str(pdf_file)) as doc:
+        p4 = doc.new_page(width=595, height=842)
+        p4.insert_image(pymupdf.Rect(72, 72, 312, 232), stream=_make_png_bytes(240, 160, (30, 100, 180)))
+        doc.save(str(tmp_path / "fallback_dedup.pdf"))
+
+    # Simulate pymupdf4llm failing to import so it falls back to page.get_text("text")
+    monkeypatch.setitem(sys.modules, "pymupdf4llm", None)
+
+    vault = tmp_path / "v_fallback"
+    # Omit --bucket and --out-dir to test default bucket inference & vault tmp dir resolution
+    rc = mod.main([str(tmp_path / "fallback_dedup.pdf"), "--vault", str(vault)])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["bucket"] == "fallback_dedup"
+    assert Path(summary["body_md_path"]).parent == vault / ".aiwiki" / "tmp" / "fallback_dedup"
+    assert "## Page 1" in Path(summary["body_md_path"]).read_text(encoding="utf-8")
+    assert len(summary["images"]) == 1  # second identical image deduplicated
+
+    # _resolve_pdf_dirs without vault_root and without out_dir
+    b_name, b_dir, out_d = mod._resolve_pdf_dirs("https://example.com/2401.99999.pdf", None, None, None)
+    assert b_name == "2401.99999"
+    assert b_dir == out_d / "attachments" / "2401.99999"
+
+    # _extract_page_images skips exceptions and empty image payloads
+    class FakeDoc:
+        def extract_image(self, xref: int) -> dict[str, Any]:
+            if xref == 1:
+                raise RuntimeError("corrupt xref")
+            return {"image": b"", "width": 200, "height": 200}
+
+    class FakePage:
+        def get_images(self, full: bool = True) -> list[tuple[int, ...]]:
+            return [(1,), (2,)]
+
+    imgs, small = mod._extract_page_images(
+        FakeDoc(), FakePage(), 1, "b", tmp_path, 120, 80, set(), []
+    )
+    assert imgs == [] and small == 0
+
+    # CLI error return code 1 for missing PDF
+    rc_err = mod.main([str(tmp_path / "does_not_exist.pdf")])
+    assert rc_err == 1
+    err_stderr = capsys.readouterr().err
+    assert "error" in err_stderr

@@ -1,10 +1,14 @@
 [run]
-source = aiwiki
+source =
+    aiwiki
+    skills/aiwiki-import-pdf/scripts
+    skills/aiwiki-import-feishu/scripts
 branch = True
 
 [report]
 show_missing = True
 skip_empty = False
+fail_under = 95
 exclude_lines =
     pragma: no cover
     if __name__ == .__main__.:

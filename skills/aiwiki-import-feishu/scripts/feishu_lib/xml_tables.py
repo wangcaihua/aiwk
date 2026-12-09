@@ -1,0 +1,272 @@
+"""GFM table cell and list/code/nested-block rendering for Feishu XML tables."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+
+from feishu_lib.code_blocks import (
+    extract_code_text,
+    format_table_code_block_element,
+    try_format_multiline_code_in_table,
+)
+from feishu_lib.xml_inline_and_lists import (
+    is_block_child_in_list,
+    is_checkbox_done,
+    render_inline,
+    render_inline_child,
+)
+
+
+def clean_table_inline_fragment(text: str) -> str:
+    """Collapse physical newlines and trim leading/trailing `<br>` inside table fragments."""
+    cleaned = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    return re.sub(r"^(?:<br>\s*)+|(?:\s*<br>)+$", "", cleaned).strip()
+
+
+def render_table_paragraph_element(p_el: ET.Element, img_map: dict[str, str]) -> str:
+    """Render a `<p>` element inside a GFM table cell."""
+    sub = list(p_el)
+    if (
+        len(sub) == 1
+        and sub[0].tag == "latex"
+        and not (p_el.text or "").strip()
+        and not (sub[0].tail or "").strip()
+    ):
+        expr = " ".join(ln.strip() for ln in (sub[0].text or "").splitlines() if ln.strip())
+        return f"${expr}$" if expr else ""
+
+    multiline_code = try_format_multiline_code_in_table(p_el)
+    if multiline_code is not None:
+        return multiline_code
+    return clean_table_inline_fragment(render_inline(p_el, img_map, in_table=True))
+
+
+def _collect_table_item_segments(
+    item_el: ET.Element, img_map: dict[str, str], *, depth: int
+) -> list[tuple[str, str]]:
+    segments: list[tuple[str, str]] = []
+    inline_buf: list[str] = [item_el.text] if item_el.text else []
+
+    def _flush_inline() -> None:
+        flushed = clean_table_inline_fragment("".join(inline_buf))
+        inline_buf.clear()
+        if flushed:
+            segments.append(("pre" if flushed.startswith("<pre") else "content", flushed))
+
+    for ch in item_el:
+        if is_block_child_in_list(ch):
+            _flush_inline()
+            if ch.tag in ("ul", "ol"):
+                for sub_line in render_table_list_element(ch, img_map, depth=depth + 1):
+                    segments.append(("nested", sub_line))
+            elif ch.tag == "checkbox":
+                cb_depth = depth + 1 if any(k != "nested" for k, _ in segments) else depth
+                for sub_line in render_table_checkbox_element(ch, img_map, depth=cb_depth):
+                    segments.append(("nested", sub_line))
+            else:
+                for blk in render_table_block_element(ch, img_map):
+                    if blk:
+                        segments.append(("pre" if blk.startswith("<pre") else "content", blk))
+        else:
+            inline_buf.append(render_inline_child(ch, img_map, in_table=True))
+        if ch.tail:
+            inline_buf.append(ch.tail)
+    _flush_inline()
+    return segments
+
+
+def render_table_item_with_prefix(
+    item_el: ET.Element, img_map: dict[str, str], *, prefix: str, depth: int
+) -> list[str]:
+    """Render a list or checkbox item inside a table cell with proper indentation."""
+    pure_code = try_format_multiline_code_in_table(item_el)
+    if pure_code is not None:
+        return [f"{prefix}{pure_code}"]
+    if not any(is_block_child_in_list(ch) for ch in item_el):
+        txt = clean_table_inline_fragment(render_inline(item_el, img_map, in_table=True))
+        return [f"{prefix}{txt}"] if txt else []
+
+    segments = _collect_table_item_segments(item_el, img_map, depth=depth)
+    if not segments:
+        return []
+    if all(kind == "nested" for kind, _ in segments):
+        return [txt for _, txt in segments]
+
+    out_lines: list[str] = []
+    prefixed_first = False
+    cont_indent = "&nbsp;&nbsp;" * (depth + 1)
+    for kind, txt in segments:
+        if kind == "nested":
+            out_lines.append(txt)
+        elif not prefixed_first:
+            out_lines.append(f"{prefix}{txt}")
+            prefixed_first = True
+        elif kind == "pre":
+            out_lines.append(txt)
+        else:
+            out_lines.append(f"{cont_indent}{txt}")
+    return out_lines
+
+
+def render_table_checkbox_element(
+    cb_el: ET.Element, img_map: dict[str, str], *, depth: int = 0
+) -> list[str]:
+    """Render a `<checkbox>` element inside a GFM table cell."""
+    marker = "☑" if is_checkbox_done(cb_el) else "☐"
+    indent = "&nbsp;&nbsp;" * depth
+    return render_table_item_with_prefix(cb_el, img_map, prefix=f"{indent}{marker} ", depth=depth)
+
+
+def render_table_list_element(
+    list_el: ET.Element, img_map: dict[str, str], *, depth: int = 0
+) -> list[str]:
+    """Render an `<ul>` or `<ol>` element inside a GFM table cell."""
+    is_ordered = list_el.tag == "ol"
+    indent = "&nbsp;&nbsp;" * depth
+    rendered_lines: list[str] = []
+    item_idx = 0
+    for child in list_el:
+        if child.tag == "checkbox":
+            rendered_lines.extend(render_table_checkbox_element(child, img_map, depth=depth))
+            continue
+        if child.tag in ("ul", "ol"):
+            rendered_lines.extend(render_table_list_element(child, img_map, depth=depth + 1))
+            continue
+        item_idx += 1
+        if "done" in child.attrib or "checked" in child.attrib:
+            marker = "☑" if is_checkbox_done(child) else "☐"
+            prefix = f"{indent}{marker} "
+        elif is_ordered:
+            prefix = f"{item_idx}. " if depth == 0 else f"{indent}{item_idx}) "
+        else:
+            prefix = "• " if depth == 0 else f"{indent}◦ "
+        rendered_lines.extend(render_table_item_with_prefix(child, img_map, prefix=prefix, depth=depth))
+    return rendered_lines
+
+
+def _render_table_container_block(child: ET.Element, img_map: dict[str, str]) -> list[str]:
+    tag = child.tag
+    if tag == "callout":
+        emoji = child.attrib.get("emoji", "💡")
+        sub_blocks = [b for sub in child for b in render_table_block_element(sub, img_map)]
+        if not sub_blocks:
+            txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
+            sub_blocks = [txt] if txt else []
+        if sub_blocks and emoji:
+            sub_blocks[0] = f"{emoji} {sub_blocks[0]}"
+        return sub_blocks
+    if tag == "blockquote":
+        if any(is_block_child_in_list(ch) for ch in child):
+            return [b for sub in child for b in render_table_block_element(sub, img_map)]
+        txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
+        return [txt] if txt else []
+    if tag == "grid":
+        return [
+            b for col in child if col.tag == "column"
+            for sub in col for b in render_table_block_element(sub, img_map)
+        ]
+    nested_rows: list[str] = []
+    for tr in _iter_table_rows(child):
+        row_cells = [render_table_cell(c, img_map) for c in tr if c.tag in ("td", "th")]
+        if any(row_cells):
+            nested_rows.append(" / ".join(c for c in row_cells if c))
+    return nested_rows
+
+
+def render_table_block_element(child: ET.Element, img_map: dict[str, str]) -> list[str]:
+    """Render any block element nested inside a GFM table cell."""
+    tag = child.tag
+    if tag == "p":
+        rendered = render_table_paragraph_element(child, img_map)
+        return [rendered] if rendered else []
+    if tag in ("pre", "code-block", "code"):
+        return [format_table_code_block_element(child)] if extract_code_text(child) else []
+    if tag in ("ul", "ol"):
+        return render_table_list_element(child, img_map, depth=0)
+    if tag == "checkbox":
+        return render_table_checkbox_element(child, img_map, depth=0)
+    if tag == "img":
+        tok = child.attrib.get("src") or child.attrib.get("token") or ""
+        alt = (child.attrib.get("alt") or "image").replace("\n", " ").strip()[:60]
+        return [f"![{alt}]({img_map.get(tok, tok)})"]
+    if tag == "whiteboard":
+        tok = child.attrib.get("token") or child.attrib.get("src") or ""
+        return [f"![白板]({img_map.get(tok, tok)})"]
+    if tag in ("callout", "blockquote", "grid", "table"):
+        return _render_table_container_block(child, img_map)
+    if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        heading_txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
+        return [f"**{heading_txt}**"] if heading_txt else []
+    if tag in ("hr", "divider"):
+        return ["---"]
+    txt = clean_table_inline_fragment(render_inline(child, img_map, in_table=True))
+    return [txt] if txt else []
+
+
+def render_table_cell(cell: ET.Element, img_map: dict[str, str]) -> str:
+    """Render a `<td>` or `<th>` cell into a single-line escaped GFM table cell string."""
+    pure_code = try_format_multiline_code_in_table(cell)
+    if pure_code is not None:
+        blocks = [pure_code]
+    elif any(is_block_child_in_list(ch) for ch in cell):
+        blocks = []
+        inline_buf: list[str] = [cell.text] if cell.text else []
+        for ch in cell:
+            if is_block_child_in_list(ch):
+                flushed = clean_table_inline_fragment("".join(inline_buf))
+                inline_buf.clear()
+                if flushed:
+                    blocks.append(flushed)
+                blocks.extend(render_table_block_element(ch, img_map))
+            else:
+                inline_buf.append(render_inline_child(ch, img_map, in_table=True))
+            if ch.tail:
+                inline_buf.append(ch.tail)
+        flushed = clean_table_inline_fragment("".join(inline_buf))
+        if flushed:
+            blocks.append(flushed)
+    else:
+        txt = clean_table_inline_fragment(render_inline(cell, img_map, in_table=True))
+        blocks = [txt] if txt else []
+
+    cell_txt = "<br>".join(b for b in blocks if b)
+    cell_txt = cell_txt.replace("\r\n", "<br>").replace("\r", "<br>").replace("\n", "<br>")
+    return re.sub(r"(?<!\\)\|", r"\\|", cell_txt)
+
+
+def _iter_table_rows(table_el: ET.Element) -> list[ET.Element]:
+    rows: list[ET.Element] = []
+    for child in table_el:
+        if child.tag == "tr":
+            rows.append(child)
+        elif child.tag in ("thead", "tbody", "tfoot"):
+            rows.extend(sub for sub in child if sub.tag == "tr")
+    return rows
+
+
+def render_table_element(table_el: ET.Element, img_map: dict[str, str]) -> str:
+    """Render a Feishu `<table>` element into a GFM Markdown pipe table."""
+    rows: list[list[str]] = []
+    for tr in _iter_table_rows(table_el):
+        cells: list[str] = []
+        for cell in tr:
+            if cell.tag not in ("td", "th"):
+                continue
+            cells.append(render_table_cell(cell, img_map))
+            raw_colspan = (cell.attrib.get("colspan") or cell.attrib.get("col_span") or "").strip()
+            if raw_colspan.isdigit() and int(raw_colspan) > 1:
+                cells.extend([""] * (int(raw_colspan) - 1))
+        if cells:
+            rows.append(cells)
+
+    if not rows:
+        return ""
+    ncols = max(len(r) for r in rows)
+    if ncols == 0:
+        return ""
+    header = rows[0] + [""] * (ncols - len(rows[0]))
+    lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * ncols) + " |"]
+    for r in rows[1:]:
+        lines.append("| " + " | ".join(r + [""] * (ncols - len(r))) + " |")
+    return "\n".join(lines)

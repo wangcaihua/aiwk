@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from aiwiki.builder import scaffold
+from aiwiki.vault import scaffold
 
 
 @pytest.fixture

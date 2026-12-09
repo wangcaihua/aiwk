@@ -224,23 +224,23 @@ flowchart TD
 ├── AIWIKI_GUIDE.md              # 安装、CLI 与自动化配置手册
 ├── pyproject.toml               # 极简依赖：typer, rich, pyyaml, python-dotenv, jieba, openai
 ├── aiwiki/
-│   ├── config.py / llm.py / embeddings.py # 模型与嵌入客户端（支持 echo / hash 离线确定性模式）
-│   ├── parser.py / markdown.py            # 代码块感知标题树解析、L0 归一化、重名章节消歧与公式规范化
-│   ├── index_store.py                     # SQLite 摘要缓存与 L1 向量余弦 + jieba BM25 混合检索
-│   ├── progressive.py                     # Map-Reduce 多文档并行级联摘要器、L1 catalog、L2 outline、L3 read
-│   ├── git_hooks.py                       # Git post-commit / post-merge / post-checkout 幂等钩子管理
-│   ├── session_hook.py                    # Agent SessionStart 动态馆藏雷达生成与双端配置安装器
-│   ├── ingest_tools.py / vault_ops.py     # 自由路径写入、SHA-256 附件去重归档、轻量断链/表格图片校验
-│   ├── builder.py / image_layout.css      # Vault 初始化脚手架与 Obsidian 多图等高排版 CSS
-│   └── cli.py                             # 无状态 CLI 统一入口
-├── skills/                      # 便携 Agent Skills（共享 skills/markdown-spec.md）
+│   ├── errors.py / settings.py / fs_utils.py # 领域异常、配置分层、路径校验与 O(1) 媒体去重/文件锁
+│   ├── parsing/                              # 代码块感知标题树解析、L0 归一化、红线守卫与章节寻址
+│   ├── providers/                            # LLM 与向量嵌入 Protocol 注册表（重试、并发限流、echo/flaky/hash）
+│   ├── storage/                              # SQLite WAL 持久化存储与 Schema 版本迁移（v2 + index_meta）
+│   ├── search/                               # jieba BM25 与向量余弦/RRF 混合检索（可选 numpy 加速）
+│   ├── indexing/                             # 并行级联更新、防抖匹配器与单篇失败隔离流水线
+│   ├── views/                                # L1 catalog、L2 outline、L3 section/line read 视图
+│   ├── vault/                                # Vault 初始化、媒体归档、写入/Patch、确定性 Lint、Git/SessionStart 钩子
+│   └── cli/                                  # 无状态 CLI 统一入口（支持 --vault/-V 与 --output/-o）
+├── skills/                      # 便携 Agent Skills（共享 skills/markdown-spec.md，复用 aiwiki 核心库）
 │   ├── markdown-spec.md         # 极简自由目录 Markdown 规范契约
 │   ├── aiwiki-read/             # 渐进式披露（L1 -> L2 -> L3）阅读 Skill
 │   ├── aiwiki-import-pdf/       # PDF 去噪解析（剥离参考文献/附录、提取配图）与四段式精读导入 Skill
-│   ├── aiwiki-import-feishu/    # 飞书文档高速导入（白板裁边、富表格保留）与多 Agent 并行批量导入 Skill
+│   ├── aiwiki-import-feishu/    # 飞书文档高速导入（feishu_lib 模块化，白板裁边、富表格保留）与批量重导 Skill
 │   ├── aiwiki-import-web/       # 网页文章清洗、配图本地化与规范导入 Skill
 │   └── aiwiki-export-feishu/    # 单篇高保真 / 多篇渐进式检索合成导出飞书文档 Skill
-└── tests/                       # 47 项离线单元与端到端集成测试套件
+└── tests/                       # 单元与 subprocess E2E 测试套件（目标 >=95% 分支+语句覆盖率）
 ```
 
 ### 6.2 CLI 核心命令契约
