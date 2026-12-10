@@ -37,11 +37,11 @@ def render_catalog_markdown(docs: list[DocCatalogItem]) -> str:
         "# 知识库全局摘要目录 (L1 Catalog)",
         "",
         f"> 共收录 **{len(docs)}** 篇文档（存储于 `.aiwiki/index.db`，不污染 Obsidian `docs/` 目录）。",
-        "> 渐进式披露下一步：`aiwiki outline <路径>` 查看 L2 文档骨架与 H3 摘要 → `aiwiki read <路径> --section \"...\"` 读取 L3 原文。",
+        "> 渐进式披露下一步：`aiwk outline <路径>` 查看 L2 文档骨架与 H3 摘要 → `aiwk read <路径> --section \"...\"` 读取 L3 原文。",
         "",
     ]
     if not docs:
-        lines.extend(["*当前索引为空，请先运行 `aiwiki index`。*", ""])
+        lines.extend(["*当前索引为空，请先运行 `aiwk index`。*", ""])
         return "\n".join(lines)
 
     groups: dict[str, list[DocCatalogItem]] = {}
@@ -67,7 +67,7 @@ def build_catalog_view(
     vault = Path(vault_root).resolve()
     if not (vault / "docs").is_dir():
         raise VaultNotInitializedError(
-            f"{vault}/docs does not exist; run `aiwiki init` first."
+            f"{vault}/docs does not exist; run `aiwk init` first."
         )
 
     with IndexStore(vault, create_if_missing=False) as store:
@@ -108,7 +108,7 @@ def render_catalog_table(
         console = Console()
     docs = res["documents"]
     if not docs:
-        console.print("[yellow]当前 SQLite 摘要库为空，请先运行 `aiwiki index`。[/yellow]")
+        console.print("[yellow]当前 SQLite 摘要库为空，请先运行 `aiwk index`。[/yellow]")
         return
     from rich.table import Table
 

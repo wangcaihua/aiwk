@@ -187,7 +187,7 @@ def build_document_outline(
     if is_stale:
         md_lines.extend(
             [
-                f"> **[索引已过期]** 原文已变更，以下摘要可能滞后，建议运行 `aiwiki index -p {rel_path}`。",
+                f"> **[索引已过期]** 原文已变更，以下摘要可能滞后，建议运行 `aiwk index -p {rel_path}`。",
                 "",
             ]
         )

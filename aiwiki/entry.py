@@ -367,7 +367,7 @@ def _run_index_fast(argv: list[str]) -> int | None:
 
     try:
         if not (vault / "docs").is_dir():
-            raise VaultNotInitializedError(f"{vault}/docs 不存在，请先运行 aiwiki init。")
+            raise VaultNotInitializedError(f"{vault}/docs 不存在，请先运行 aiwk init。")
         res = index_vault(
             vault, paths=opts.get("paths") or None, full=full, dry_run=dry_run, workers=workers
         )

@@ -6,10 +6,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from aiwiki.errors import DocumentConflictError, InvalidDocPathError
+from aiwiki.errors import DocumentConflictError, InvalidDocPathError, VaultNotInitializedError
 from aiwiki.fs_utils import (
     atomic_write_text,
     file_lock,
+    is_indexable_doc_rel_path,
     normalize_rel_path,
     resolve_vault_doc_path,
     sha256_text,
@@ -34,16 +35,18 @@ def _resolve_free_write_target(
             raw = f"{dir_clean}/{raw}"
 
     norm = normalize_rel_path(raw)
-    if not norm or norm.startswith(".."):
+    if not norm or norm in (".", "..") or norm.startswith(".."):
         raise InvalidDocPathError(f"Invalid document target path: {doc_path!r}")
     if not norm.endswith(".md"):
         norm = f"{norm}.md"
-    if norm.startswith("attachments/") or norm.startswith(".obsidian/"):
+
+    abs_target, resolved_rel = resolve_vault_doc_path(vault_root, norm)
+    if not is_indexable_doc_rel_path(resolved_rel):
         raise InvalidDocPathError(
-            f"Cannot write Markdown document inside reserved directory: {norm!r}"
+            f"Cannot write Markdown document inside reserved or hidden path: {resolved_rel!r}"
         )
 
-    return resolve_vault_doc_path(vault_root, norm)
+    return abs_target, resolved_rel
 
 
 def _first_h1(text: str) -> str | None:
@@ -93,6 +96,8 @@ def _merge_h2_patch(existing_body: str, patch_body: str) -> str:
     if not patch_sections:
         base = existing_body.rstrip()
         addition = patch_body.strip()
+        if not addition:
+            return f"{base}\n" if base else "\n"
         return f"{base}\n\n{addition}\n" if base else f"{addition}\n"
 
     existing_preamble, existing_sections = _split_h2_sections(existing_body)
@@ -158,11 +163,15 @@ def _perform_write(
     else:
         merged_fm["updated_at"] = date.today().isoformat()
 
-    normalized_body = normalize_math(content_body).strip() + "\n"
+    normalized_body = normalize_math(content_body).strip()
     if patch and existing_body:
-        final_body = _merge_h2_patch(existing_body, normalized_body)
+        if normalized_body:
+            final_body = _merge_h2_patch(existing_body, normalized_body + "\n")
+        else:
+            stripped_existing = existing_body.strip()
+            final_body = (stripped_existing + "\n") if stripped_existing else "\n"
     else:
-        final_body = normalized_body
+        final_body = (normalized_body + "\n") if normalized_body else "\n"
 
     fm_block = render_frontmatter(merged_fm)
     final_text = f"{fm_block}\n{final_body}" if fm_block else final_body
@@ -196,7 +205,9 @@ def write_markdown(
     if_match: str | None = None,
 ) -> dict[str, Any]:
     """Write or patch a Markdown document at any free-form relative path inside `docs/`."""
-    vault = Path(vault_root).resolve()
+    vault = Path(vault_root).expanduser().resolve()
+    if not (vault / "docs").is_dir():
+        raise VaultNotInitializedError(f"{vault}/docs 不存在，请先运行 aiwk init。")
     target, rel_path = _resolve_free_write_target(vault, path, directory=directory)
     content_fm, content_body = split_frontmatter(content)
 
@@ -229,10 +240,13 @@ def write_markdown(
 
             idx_res = index_vault(vault, paths=[rel_path])
             failed = idx_res.get("failed") or []
+            warnings = idx_res.get("warnings") or []
             if failed:
                 first_err = failed[0]
                 err_msg = first_err.get("error") if isinstance(first_err, dict) else str(first_err)
                 result["index_warning"] = str(err_msg)
+            elif warnings:
+                result["index_warning"] = "; ".join(str(w) for w in warnings)
             else:
                 result["indexed"] = True
         except Exception as exc:

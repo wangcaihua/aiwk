@@ -16,13 +16,194 @@ from feishu_lib.code_blocks import (
     try_format_multiline_code_paragraph,
 )
 
+FILE_TAGS = frozenset({"file", "attachment"})
+TOGGLE_TAGS = frozenset({"toggle", "details"})
+MENTION_DOC_TAGS = frozenset({"mention-doc", "mention_doc"})
+MENTION_USER_TAGS = frozenset({"mention-user", "mention_user"})
+SHEET_TAGS = frozenset({"sheet", "embedded-sheet", "embedded_sheet"})
+BITABLE_TAGS = frozenset({"bitable", "embedded-bitable", "embedded_bitable"})
+EMBEDDED_DATA_TAGS = SHEET_TAGS | BITABLE_TAGS
+
 _BLOCK_ELEMENT_TAGS = frozenset(
     {
         "p", "pre", "code-block", "callout", "blockquote", "ul", "ol",
         "checkbox", "table", "grid", "img", "whiteboard",
         "h1", "h2", "h3", "h4", "h5", "h6", "hr", "divider",
     }
+    | FILE_TAGS
+    | TOGGLE_TAGS
+    | EMBEDDED_DATA_TAGS
 )
+
+
+def collapse_inline_ws(text: str) -> str:
+    """Collapse internal whitespace and newlines into single spaces."""
+    return " ".join(text.split())
+
+
+def extract_file_info(el: ET.Element) -> tuple[str, str, str]:
+    """Extract `(token, name, url)` from a Feishu `<file>` or `<attachment>` element."""
+    token = (
+        el.attrib.get("token")
+        or el.attrib.get("file_token")
+        or el.attrib.get("src")
+        or ""
+    ).strip()
+    raw_name = (
+        el.attrib.get("name")
+        or el.attrib.get("title")
+        or "".join(el.itertext())
+        or ""
+    )
+    name = collapse_inline_ws(raw_name)
+    url = (el.attrib.get("url") or el.attrib.get("href") or "").strip()
+    return token, name, url
+
+
+def render_file_link(el: ET.Element, img_map: dict[str, str]) -> str:
+    """Render `<file>` / `<attachment>` into a localized or placeholder Markdown link."""
+    token, name, url = extract_file_info(el)
+    if token:
+        display = name or token
+        target = img_map.get(token) or f"feishu-file://{token}"
+        return f"[📎 {display}]({target})"
+    display = name or "附件"
+    if url:
+        return f"[文件: {display}]({url})"
+    return f"[文件: {display}]"
+
+
+def render_mention_doc(
+    el: ET.Element, img_map: dict[str, str], *, in_table: bool = False
+) -> str:
+    """Render `<mention-doc>` / `<mention_doc>` as `[title](url)` when resolvable."""
+    inner_txt = collapse_inline_ws(render_inline(el, img_map, in_table=in_table))
+    attr_title = collapse_inline_ws(
+        el.attrib.get("title") or el.attrib.get("text") or el.attrib.get("name") or ""
+    )
+    url = (el.attrib.get("url") or el.attrib.get("href") or "").strip()
+    token = (
+        el.attrib.get("token")
+        or el.attrib.get("doc_token")
+        or el.attrib.get("obj_token")
+        or ""
+    ).strip()
+    doc_type = (el.attrib.get("type") or el.attrib.get("obj_type") or "").strip().lower()
+    if not url and token:
+        kind = "wiki" if doc_type == "wiki" else "docx"
+        url = f"https://feishu.cn/{kind}/{token}"
+    label = inner_txt or attr_title or token or url
+    if not label:
+        return ""
+    if url:
+        return f"[{label}]({url})"
+    return label
+
+
+def render_mention_user(
+    el: ET.Element, img_map: dict[str, str], *, in_table: bool = False
+) -> str:
+    """Render `<mention-user>` / `<mention_user>` as `@Name`."""
+    inner_txt = collapse_inline_ws(render_inline(el, img_map, in_table=in_table))
+    attr_name = collapse_inline_ws(
+        el.attrib.get("name")
+        or el.attrib.get("user_name")
+        or el.attrib.get("display_name")
+        or el.attrib.get("title")
+        or el.attrib.get("text")
+        or ""
+    )
+    fallback_id = collapse_inline_ws(
+        el.attrib.get("open_id") or el.attrib.get("user_id") or el.attrib.get("id") or ""
+    )
+    name = inner_txt or attr_name or fallback_id
+    if not name:
+        return ""
+    return name if name.startswith("@") else f"@{name}"
+
+
+def extract_embedded_data_info(
+    el: ET.Element, img_map: dict[str, str]
+) -> tuple[bool, str, str, str, str]:
+    """Extract `(is_bitable, kind_label, display_title, resolved_url, token)` for sheet/bitable."""
+    is_bitable = el.tag in BITABLE_TAGS
+    kind_label = "飞书多维表格" if is_bitable else "飞书表格"
+    token = (
+        el.attrib.get("token")
+        or el.attrib.get("sheet_token")
+        or el.attrib.get("bitable_token")
+        or el.attrib.get("app_token")
+        or el.attrib.get("spreadsheet_token")
+        or el.attrib.get("src")
+        or ""
+    ).strip()
+    url = (el.attrib.get("url") or el.attrib.get("href") or "").strip()
+    if not url and token:
+        url_seg = "base" if is_bitable else "sheets"
+        url = f"https://feishu.cn/{url_seg}/{token}"
+    raw_title = (
+        el.attrib.get("title")
+        or el.attrib.get("name")
+        or el.attrib.get("caption")
+        or ""
+    ).strip()
+    if not raw_title:
+        raw_title = render_inline(el, img_map).strip()
+    display_title = collapse_inline_ws(raw_title) or kind_label
+    return is_bitable, kind_label, display_title, url, token
+
+
+def render_embedded_data_inline(el: ET.Element, img_map: dict[str, str]) -> str:
+    """Render an inline or single-line `<sheet>` / `<bitable>` reference."""
+    is_bitable, _, display_title, url, _ = extract_embedded_data_info(el, img_map)
+    icon = "📋" if is_bitable else "📊"
+    if url:
+        return f"{icon} [{display_title}]({url})"
+    return f"{icon} {display_title}"
+
+
+def split_toggle_header(
+    el: ET.Element, img_map: dict[str, str], *, in_table: bool = False
+) -> tuple[str, ET.Element | None, bool]:
+    """Extract `(summary_text, consumed_header_child, has_explicit_summary)` from `<toggle>`/`<details>`."""
+    header_child = next(
+        (ch for ch in el if ch.tag in ("summary", "header", "title")),
+        None,
+    )
+    child_summary = (
+        collapse_inline_ws(render_inline(header_child, img_map, in_table=in_table))
+        if header_child is not None
+        else ""
+    )
+    attr_summary = collapse_inline_ws(
+        el.attrib.get("title") or el.attrib.get("summary") or el.attrib.get("label") or ""
+    )
+    explicit = bool(attr_summary or child_summary)
+    summary = attr_summary or child_summary or "详情"
+    return summary, header_child, explicit
+
+
+def render_inline_leaf_tag(
+    child: ET.Element, img_map: dict[str, str], *, in_table: bool = False
+) -> str | None:
+    """Render leaf/mention/media XML tags that depend on tag+attributes, or return None."""
+    tag = child.tag
+    if tag == "img":
+        tok = child.attrib.get("src") or child.attrib.get("token") or ""
+        alt = collapse_inline_ws(child.attrib.get("alt") or "image")[:60]
+        return f"![{alt}]({img_map.get(tok, tok)})"
+    if tag == "whiteboard":
+        tok = child.attrib.get("token") or child.attrib.get("src") or ""
+        return f"![白板]({img_map.get(tok, tok)})"
+    if tag in FILE_TAGS:
+        return render_file_link(child, img_map)
+    if tag in MENTION_DOC_TAGS:
+        return render_mention_doc(child, img_map, in_table=in_table)
+    if tag in MENTION_USER_TAGS:
+        return render_mention_user(child, img_map, in_table=in_table)
+    if tag in EMBEDDED_DATA_TAGS:
+        return render_embedded_data_inline(child, img_map)
+    return None
 
 
 def _render_inline_code_child(
@@ -70,6 +251,14 @@ def extract_latex_text(el: ET.Element) -> str:
     return "".join(parts)
 
 
+def format_display_latex(el: ET.Element) -> str:
+    """Extract and format a standalone `<latex>` element as a `$$` block."""
+    raw = extract_latex_text(el).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in raw.splitlines() if ln.strip()]
+    expr = "\n".join(lines).strip()
+    return f"$$\n{expr}\n$$" if expr else ""
+
+
 def render_inline_child(
     child: ET.Element, img_map: dict[str, str], *, in_table: bool = False
 ) -> str:
@@ -80,11 +269,23 @@ def render_inline_child(
 
     if tag == "latex":
         raw_latex = extract_latex_text(child)
+        expr = " ".join(ln.strip() for ln in raw_latex.splitlines() if ln.strip())
+        return f"${expr}$" if expr else ""
+
+    leaf = render_inline_leaf_tag(child, img_map, in_table=in_table)
+    if leaf is not None:
+        return leaf
+
+    if tag in TOGGLE_TAGS:
         if in_table:
-            expr = " ".join(ln.strip() for ln in raw_latex.splitlines() if ln.strip())
-            return f"${expr}$" if expr else ""
-        stripped = raw_latex.strip()
-        return f"${stripped}$" if stripped else ""
+            from feishu_lib.xml_tables import render_table_block_element
+
+            blocks = render_table_block_element(child, img_map)
+            return "<br>".join(blocks) if blocks else ""
+        from feishu_lib.xml_converter import render_toggle_element
+
+        rendered = render_toggle_element(child, img_map)
+        return f"\n\n{rendered}\n\n" if rendered else ""
 
     inner = render_inline(child, img_map, in_table=in_table)
     if tag in ("b", "strong"):
@@ -97,13 +298,6 @@ def render_inline_child(
         return f"<u>{inner}</u>" if inner.strip() else inner
     if tag == "a":
         return f"[{inner}]({child.attrib.get('href', '')})"
-    if tag == "img":
-        tok = child.attrib.get("src") or child.attrib.get("token") or ""
-        alt = (child.attrib.get("alt") or "image").replace("\n", " ").strip()[:60]
-        return f"![{alt}]({img_map.get(tok, tok)})"
-    if tag == "whiteboard":
-        tok = child.attrib.get("token") or child.attrib.get("src") or ""
-        return f"![白板]({img_map.get(tok, tok)})"
     if tag == "br":
         return "<br>" if in_table else "  \n"
     return inner
@@ -150,6 +344,41 @@ def is_checkbox_done(el: ET.Element) -> bool:
     return val in ("true", "1", "yes")
 
 
+def collect_mixed_children_blocks(
+    container: ET.Element,
+    img_map: dict[str, str],
+    *,
+    render_block_fn: Callable[[ET.Element, dict[str, str]], list[str]],
+    in_table: bool = False,
+    skip_child: ET.Element | None = None,
+) -> list[str]:
+    """Render mixed inline text and block children inside a container in document order."""
+    blocks: list[str] = []
+    inline_buf: list[str] = [container.text] if container.text else []
+
+    def _flush() -> None:
+        raw = "".join(inline_buf)
+        inline_buf.clear()
+        flushed = collapse_inline_ws(raw) if in_table else raw.strip()
+        if flushed:
+            blocks.append(flushed)
+
+    for ch in container:
+        if skip_child is not None and ch is skip_child:
+            if ch.tail:
+                inline_buf.append(ch.tail)
+            continue
+        if is_block_child_in_list(ch):
+            _flush()
+            blocks.extend(render_block_fn(ch, img_map))
+        else:
+            inline_buf.append(render_inline_child(ch, img_map, in_table=in_table))
+        if ch.tail:
+            inline_buf.append(ch.tail)
+    _flush()
+    return blocks
+
+
 def _render_list_item_blocks(
     li: ET.Element,
     img_map: dict[str, str],
@@ -161,24 +390,9 @@ def _render_list_item_blocks(
     if not any(is_block_child_in_list(ch) for ch in li):
         txt = render_inline(li, img_map).strip()
         return [txt] if txt else []
-
-    li_blocks: list[str] = []
-    inline_buf: list[str] = [li.text] if li.text else []
-    for ch in li:
-        if is_block_child_in_list(ch):
-            flushed = "".join(inline_buf).strip()
-            inline_buf.clear()
-            if flushed:
-                li_blocks.append(flushed)
-            li_blocks.extend(render_block_fn(ch, img_map))
-        else:
-            inline_buf.append(render_inline_child(ch, img_map))
-        if ch.tail:
-            inline_buf.append(ch.tail)
-    flushed = "".join(inline_buf).strip()
-    if flushed:
-        li_blocks.append(flushed)
-    return li_blocks
+    return collect_mixed_children_blocks(
+        li, img_map, render_block_fn=render_block_fn, in_table=False
+    )
 
 
 def render_list_element(
@@ -224,8 +438,7 @@ def render_paragraph_element(p_el: ET.Element, img_map: dict[str, str]) -> str:
         and not (p_el.text or "").strip()
         and not (sub[0].tail or "").strip()
     ):
-        expr = (sub[0].text or "").strip()
-        return f"$$\n{expr}\n$$"
+        return format_display_latex(sub[0])
 
     multiline_code = try_format_multiline_code_paragraph(p_el)
     if multiline_code is not None:

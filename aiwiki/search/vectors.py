@@ -103,14 +103,14 @@ def score_cosine_batch(
         if len(blob) % 4 != 0:
             raise EmbeddingMismatchError(
                 f"Stored embedding dim 0 != query dim {q_dims} for {doc.doc_path}; "
-                "run `aiwiki index` to re-embed."
+                "run `aiwk index` to re-embed."
             )
         d_arr = unpack_embedding(blob)
         assert d_arr is not None
         if len(d_arr) != q_dims:
             raise EmbeddingMismatchError(
                 f"Stored embedding dim {len(d_arr)} != query dim {q_dims} "
-                f"for {doc.doc_path}; run `aiwiki index` to re-embed."
+                f"for {doc.doc_path}; run `aiwk index` to re-embed."
             )
         valid_paths.append(doc.doc_path)
         valid_blobs.append(blob)

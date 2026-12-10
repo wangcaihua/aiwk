@@ -119,7 +119,7 @@ def _build_matched_sections(
             "section": heading_path,
             "score": round(sec_score, 4),
             "snippet": _make_snippet(sec_rec, q_tokens, fallback=heading_path),
-            "read_cmd": f'aiwiki read {doc_path} --section "{heading_path}"',
+            "read_cmd": f'aiwk read {doc_path} --section "{heading_path}" --json',
         }
         for sec_score, heading_path, sec_rec in candidates[:3]
     ]
@@ -187,7 +187,7 @@ def _rank_and_format(
                     "bm25_score": round(s_bm25, 4),
                 },
                 "matched_sections": matched_sections,
-                "next_step": f"aiwiki outline {p}",
+                "next_step": f"aiwk outline {p} --json",
             }
         )
 
@@ -347,7 +347,7 @@ def render_search_table(
     results = res.get("results") or []
     if not results:
         if res.get("total_indexed", 0) == 0:
-            console.print("[yellow]当前索引为空，请先运行 `aiwiki index` 建立摘要索引。[/yellow]")
+            console.print("[yellow]当前索引为空，请先运行 `aiwk index` 建立摘要索引。[/yellow]")
         else:
             console.print("[yellow]未检索到匹配文档，可尝试降低 --threshold 或换用 keyword/semantic 模式。[/yellow]")
         return
@@ -381,4 +381,4 @@ def render_search_table(
         row.append(summary_cell)
         table.add_row(*row)
     console.print(table)
-    console.print('[dim]下一步：运行 `aiwiki outline <路径>` 或 `aiwiki read <路径> --section "<章节>"` 查看详情。[/dim]')
+    console.print('[dim]下一步：运行 `aiwk outline <路径>` 或 `aiwk read <路径> --section "<章节>"` 查看详情。[/dim]')

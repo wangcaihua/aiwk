@@ -184,11 +184,11 @@ def test_hook_fallback_to_aiwiki_cli_and_missing_interpreter(tmp_path: Path, mon
     install_hooks(vault)
     monkeypatch.undo()
 
-    # 1. With executable `aiwiki` on PATH -> falls back to `aiwiki index -o <vault> --quiet`
+    # 1. With executable `aiwk` on PATH -> falls back to `aiwk index -o <vault> --quiet`
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     marker_out = tmp_path / "fallback_ran.txt"
-    fake_cli = bin_dir / "aiwiki"
+    fake_cli = bin_dir / "aiwk"
     fake_cli.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
@@ -203,23 +203,23 @@ def test_hook_fallback_to_aiwiki_cli_and_missing_interpreter(tmp_path: Path, mon
     doc.write_text("# Fallback\n\nBody.\n", encoding="utf-8")
     _run_git(vault, ["add", "docs/fallback.md"], env=env)
     fallback_env = {**env, "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"}
-    _run_git(vault, ["commit", "-m", "Commit with aiwiki CLI fallback"], env=fallback_env)
+    _run_git(vault, ["commit", "-m", "Commit with aiwk CLI fallback"], env=fallback_env)
 
     assert marker_out.is_file()
     assert f"index -o {vault.resolve()} --quiet" in marker_out.read_text(encoding="utf-8")
     log_text = (vault / ".aiwiki" / "logs" / "index.log").read_text(encoding="utf-8")
-    assert "sync start (aiwiki)" in log_text
+    assert "sync start (aiwk)" in log_text
     assert "fallback ok" in log_text
 
-    # 2. Without executable python OR `aiwiki` on PATH -> logs UTC timestamp error + warns stderr
+    # 2. Without executable python OR `aiwk` on PATH -> logs UTC timestamp error + warns stderr
     doc2 = vault / "docs" / "missing_both.md"
     doc2.write_text("# Missing\n\nBody.\n", encoding="utf-8")
     _run_git(vault, ["add", "docs/missing_both.md"], env=env)
-    # Minimal PATH with standard POSIX tools (mkdir, date, grep, git) but no aiwiki
+    # Minimal PATH with standard POSIX tools (mkdir, date, grep, git) but no aiwk
     minimal_path = "/usr/bin:/bin"
     missing_env = {**env, "PATH": minimal_path}
-    proc = _run_git(vault, ["commit", "-m", "Commit with neither python nor aiwiki"], env=missing_env)
-    expected_err = f"[aiwiki] ERROR: neither {fake_py} nor aiwiki CLI found"
+    proc = _run_git(vault, ["commit", "-m", "Commit with neither python nor aiwk"], env=missing_env)
+    expected_err = f"[aiwk] ERROR: neither {fake_py} nor aiwk CLI found"
     assert expected_err in proc.stderr
 
     log_lines = (vault / ".aiwiki" / "logs" / "index.log").read_text(encoding="utf-8").splitlines()
@@ -228,7 +228,7 @@ def test_hook_fallback_to_aiwiki_cli_and_missing_interpreter(tmp_path: Path, mon
         for ln in log_lines
     )
 
-    # 3. Strict mode exits non-zero when neither interpreter nor aiwiki CLI is found
+    # 3. Strict mode exits non-zero when neither interpreter nor aiwk CLI is found
     doc3 = vault / "docs" / "strict_fail.md"
     doc3.write_text("# Strict\n\nBody.\n", encoding="utf-8")
     _run_git(vault, ["add", "docs/strict_fail.md"], env=env)
@@ -249,7 +249,7 @@ def test_hook_fallback_to_aiwiki_cli_and_missing_interpreter(tmp_path: Path, mon
 
 
 # ---------------------------------------------------------------------------
-# 3. `aiwiki hooks doctor` / `diagnose_vault_hooks`
+# 3. `aiwk hooks doctor` / `diagnose_vault_hooks`
 # ---------------------------------------------------------------------------
 
 
@@ -440,3 +440,112 @@ def test_session_start_recency_diversity_and_unindexed_hint(
     ctx_missing_db = build_session_start_context(temp_vault)
     assert "已索引文档: 0 篇" in ctx_missing_db
     assert "未索引: 20 篇" in ctx_missing_db
+
+
+def test_git_hooks_chinese_filename_merge_commit_null_oid_and_post_rewrite(
+    temp_vault: Path, tmp_path: Path
+) -> None:
+    env = _git_env({"AIWIKI_HOOK_ASYNC": "0"})
+    _configure_git_user(temp_vault, env)
+    install_hooks(temp_vault)
+
+    # 1. .git/info/exclude contains both logs/ and .env
+    exclude_text = (temp_vault / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "/.aiwiki/logs/" in exclude_text
+    assert "/.aiwiki/.env" in exclude_text
+
+    # 2. Chinese filename commit triggers post-commit (core.quotePath=false)
+    zh_doc = temp_vault / "docs" / "中文笔记.md"
+    zh_doc.write_text("# 中文笔记\n\n测试非 ASCII 文件名自动索引。\n", encoding="utf-8")
+    _run_git(temp_vault, ["add", "docs/中文笔记.md"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Add Chinese note"], env=env)
+
+    with IndexStore(temp_vault, create_if_missing=False) as store:
+        paths = {d.doc_path for d in store.list_catalog_items()}
+    assert "中文笔记.md" in paths
+
+    # 3. 2-parent merge commit via git merge --no-commit + git commit triggers post-commit (-m)
+    _run_git(temp_vault, ["checkout", "-b", "feat-merge"], env=env)
+    feat_doc = temp_vault / "docs" / "merge_feat.md"
+    feat_doc.write_text("# Merge Feat\n\nFeature content.\n", encoding="utf-8")
+    _run_git(temp_vault, ["add", "docs/merge_feat.md"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Feature doc"], env=env)
+
+    _run_git(temp_vault, ["checkout", "-"], env=env)
+    main_doc = temp_vault / "docs" / "merge_main.md"
+    main_doc.write_text("# Merge Main\n\nMain content.\n", encoding="utf-8")
+    _run_git(temp_vault, ["add", "docs/merge_main.md"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Main doc"], env=env)
+
+    # Remove feat doc from index first so we verify post-commit merge actually indexes it
+    with IndexStore(temp_vault, create_if_missing=False) as store:
+        assert all(d.doc_path != "merge_feat.md" for d in store.list_catalog_items())
+
+    _run_git(temp_vault, ["merge", "--no-ff", "--no-commit", "feat-merge"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Merge feat-merge"], env=env)
+
+    with IndexStore(temp_vault, create_if_missing=False) as store:
+        paths_after_merge = {d.doc_path for d in store.list_catalog_items()}
+    assert {"merge_feat.md", "merge_main.md"}.issubset(paths_after_merge)
+
+    # 4. post-checkout with null old OID (0000... -> HEAD) exits 0 with no fatal: bad object
+    null_oid = "0" * 40
+    head_oid = _run_git(temp_vault, ["rev-parse", "HEAD"], env=env).stdout.strip()
+    pc_hook = temp_vault / ".git" / "hooks" / "post-checkout"
+    pc_res = subprocess.run(
+        [str(pc_hook), null_oid, head_oid, "1"],
+        cwd=str(temp_vault),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pc_res.returncode == 0
+    assert "bad object" not in pc_res.stderr
+
+    # 5. post-rewrite triggers on git rebase and skips on amend
+    _run_git(temp_vault, ["checkout", "-b", "rebase-branch"], env=env)
+    rb_doc = temp_vault / "docs" / "rebase_note.md"
+    rb_doc.write_text("# Rebase Note\n\nBranch doc.\n", encoding="utf-8")
+    _run_git(temp_vault, ["add", "docs/rebase_note.md"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Branch doc"], env=env)
+
+    _run_git(temp_vault, ["checkout", "-"], env=env)
+    upstream_doc = temp_vault / "docs" / "upstream_note.md"
+    upstream_doc.write_text("# Upstream Note\n\nUpstream doc.\n", encoding="utf-8")
+    _run_git(temp_vault, ["add", "docs/upstream_note.md"], env=env)
+    _run_git(temp_vault, ["commit", "-m", "Upstream doc"], env=env)
+    upstream_branch = _run_git(temp_vault, ["rev-parse", "--abbrev-ref", "HEAD"], env=env).stdout.strip()
+
+    _run_git(temp_vault, ["checkout", "rebase-branch"], env=env)
+    _run_git(temp_vault, ["rebase", upstream_branch], env=env)
+
+    with IndexStore(temp_vault, create_if_missing=False) as store:
+        paths_after_rebase = {d.doc_path for d in store.list_catalog_items()}
+    assert "upstream_note.md" in paths_after_rebase
+    assert "rebase_note.md" in paths_after_rebase
+
+    # amend invocation of post-rewrite must skip without appending another log entry
+    log_file = temp_vault / ".aiwiki" / "logs" / "index.log"
+    before_lines = len(log_file.read_text(encoding="utf-8").splitlines())
+    pr_hook = temp_vault / ".git" / "hooks" / "post-rewrite"
+    pr_amend = subprocess.run(
+        [str(pr_hook), "amend"],
+        cwd=str(temp_vault),
+        env=env,
+        input=f"{head_oid} {head_oid}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pr_amend.returncode == 0
+    after_lines = len(log_file.read_text(encoding="utf-8").splitlines())
+    assert after_lines == before_lines
+
+    # 6. install_hooks returns vault_not_initialized on git repo missing docs/
+    plain_git = tmp_path / "plain_git_no_docs"
+    plain_git.mkdir()
+    _run_git(plain_git, ["init"], env=env)
+    res_no_docs = install_hooks(plain_git)
+    assert res_no_docs["installed"] is False
+    assert res_no_docs["reason"] == "vault_not_initialized"

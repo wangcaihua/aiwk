@@ -16,7 +16,7 @@ SEARCH_MODES = ("hybrid", "semantic", "keyword")
 AGENT_HOOK_TARGETS = ("agy-global", "agy-workspace", "claude-global", "claude-workspace")
 SESSION_FORMAT_CHOICES = ("agy", "claude", "plain")
 
-BASH_COMPLETION_SCRIPT = r"""_aiwiki_compgen_words() {
+BASH_COMPLETION_SCRIPT = r"""_aiwk_compgen_words() {
     local cur="$1"
     shift
     local w
@@ -25,18 +25,18 @@ BASH_COMPLETION_SCRIPT = r"""_aiwiki_compgen_words() {
     done
 }
 
-_aiwiki_expand_tilde() {
+_aiwk_expand_tilde() {
     local p="$1"
     if [[ "$p" == "~" ]]; then
-        _AIWIKI_TILDE_EXPANDED="$HOME"
+        _AIWK_TILDE_EXPANDED="$HOME"
     elif [[ "$p" == "~/"* ]]; then
-        _AIWIKI_TILDE_EXPANDED="$HOME/${p#~/}"
+        _AIWK_TILDE_EXPANDED="$HOME/${p#~/}"
     else
-        _AIWIKI_TILDE_EXPANDED="$p"
+        _AIWK_TILDE_EXPANDED="$p"
     fi
 }
 
-_aiwiki_resolve_vault() {
+_aiwk_resolve_vault() {
     local limit=$((COMP_CWORD - 1))
     local i=1 tok nxt val=""
     while (( i <= limit )); do
@@ -66,41 +66,41 @@ _aiwiki_resolve_vault() {
     done
 
     if [[ -n "$val" ]]; then
-        _aiwiki_expand_tilde "$val"
-        _AIWIKI_VAULT_RESOLVED="$_AIWIKI_TILDE_EXPANDED"
+        _aiwk_expand_tilde "$val"
+        _AIWK_VAULT_RESOLVED="$_AIWK_TILDE_EXPANDED"
         return 0
     fi
     if [[ -n "${AIWIKI_VAULT:-}" ]]; then
-        _aiwiki_expand_tilde "$AIWIKI_VAULT"
-        _AIWIKI_VAULT_RESOLVED="$_AIWIKI_TILDE_EXPANDED"
+        _aiwk_expand_tilde "$AIWIKI_VAULT"
+        _AIWK_VAULT_RESOLVED="$_AIWK_TILDE_EXPANDED"
         return 0
     fi
     if [[ -n "${AIWIKI_VAULT_ROOT:-}" ]]; then
-        _aiwiki_expand_tilde "$AIWIKI_VAULT_ROOT"
-        _AIWIKI_VAULT_RESOLVED="$_AIWIKI_TILDE_EXPANDED"
+        _aiwk_expand_tilde "$AIWIKI_VAULT_ROOT"
+        _AIWK_VAULT_RESOLVED="$_AIWK_TILDE_EXPANDED"
         return 0
     fi
 
     local d="$PWD"
     while true; do
         if [[ -d "$d/.aiwiki" ]]; then
-            _AIWIKI_VAULT_RESOLVED="$d"
+            _AIWK_VAULT_RESOLVED="$d"
             return 0
         fi
         [[ "$d" == "/" || -z "$d" ]] && break
         d="${d%/*}"
         [[ -z "$d" ]] && d="/"
     done
-    _AIWIKI_VAULT_RESOLVED="wiki_out"
+    _AIWK_VAULT_RESOLVED="wiki_out"
 }
 
-_aiwiki_complete_vault_paths() {
+_aiwk_complete_vault_paths() {
     local cur="$1"
     local include_files="$2"
     local subdir="${3:-}"
 
     [[ "$cur" == /* ]] && return 0
-    local docs_root="$_AIWIKI_VAULT_RESOLVED/docs"
+    local docs_root="$_AIWK_VAULT_RESOLVED/docs"
     [[ -d "$docs_root" ]] || return 0
 
     local base_dir="$docs_root"
@@ -189,9 +189,9 @@ _aiwiki_complete_vault_paths() {
     fi
 }
 
-_aiwiki_complete_media_buckets() {
+_aiwk_complete_media_buckets() {
     local cur="$1"
-    local attach_dir="$_AIWIKI_VAULT_RESOLVED/docs/attachments"
+    local attach_dir="$_AIWK_VAULT_RESOLVED/docs/attachments"
     [[ -d "$attach_dir" ]] || return 0
 
     local had_nullglob=0
@@ -208,7 +208,7 @@ _aiwiki_complete_media_buckets() {
     (( had_nullglob )) || shopt -u nullglob
 }
 
-_aiwiki_complete_doc_sections() {
+_aiwk_complete_doc_sections() {
     local cur="$1"
     local raw_path="$2"
     [[ -n "$raw_path" ]] || return 0
@@ -219,7 +219,7 @@ _aiwiki_complete_doc_sections() {
     [[ "$rel" == docs/* ]] && rel="${rel#docs/}"
     [[ -z "$rel" || "$rel" == /* || "$rel" == *..* ]] && return 0
 
-    local target="$_AIWIKI_VAULT_RESOLVED/docs/$rel"
+    local target="$_AIWK_VAULT_RESOLVED/docs/$rel"
     [[ -f "$target" ]] || return 0
 
     local -a h_levels=() h_titles=()
@@ -335,7 +335,7 @@ _aiwiki_complete_doc_sections() {
     done
 }
 
-_aiwiki_is_value_opt() {
+_aiwk_is_value_opt() {
     case "$1" in
         -V|--vault|-o|--output|-p|--prefix|--path|-m|--mode|-k|--top-k|--threshold|-s|--section|--slug|--shell|-l|--lines|-w|--workers|-d|--dir|-f|--file|--format|--content|--title|--frontmatter-json|--if-match|-b|--bucket|-t|--target|--rc-file)
             return 0
@@ -344,7 +344,7 @@ _aiwiki_is_value_opt() {
     return 1
 }
 
-_aiwiki_completion() {
+_aiwk_completion() {
     COMPREPLY=()
     local cur="${COMP_WORDS[COMP_CWORD]:-}"
     local prev="" eq_prefix=""
@@ -370,7 +370,7 @@ _aiwiki_completion() {
         tok="${COMP_WORDS[i]}"
         case "$tok" in
             --*)
-                if [[ "$tok" != *=* ]] && _aiwiki_is_value_opt "$tok"; then
+                if [[ "$tok" != *=* ]] && _aiwk_is_value_opt "$tok"; then
                     if (( i + 1 <= prior_end )) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
                         i=$((i + 3))
                     else
@@ -382,7 +382,7 @@ _aiwiki_completion() {
                 continue
                 ;;
             -*)
-                if _aiwiki_is_value_opt "$tok"; then
+                if _aiwk_is_value_opt "$tok"; then
                     if (( i + 1 <= prior_end )) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
                         i=$((i + 3))
                     else
@@ -403,9 +403,9 @@ _aiwiki_completion() {
 
     if [[ -z "$cmd" ]]; then
         if [[ -z "$eq_prefix" && "$cur" == -* ]]; then
-            _aiwiki_compgen_words "$cur" --install-completion --show-completion --help
+            _aiwk_compgen_words "$cur" --install-completion --show-completion --help
         elif [[ -z "$eq_prefix" ]]; then
-            _aiwiki_compgen_words "$cur" catalog search outline read init index write lint vault session-start media hooks completion
+            _aiwk_compgen_words "$cur" catalog search outline read init index write lint vault session-start media hooks completion
         fi
     else
         local arg_start=$((cmd_idx + 1))
@@ -424,12 +424,12 @@ _aiwiki_completion() {
                 done
                 if [[ -z "$subcmd" ]]; then
                     if [[ "$cur" == -* ]]; then
-                        _aiwiki_compgen_words "$cur" --help
+                        _aiwk_compgen_words "$cur" --help
                     else
                         case "$cmd" in
-                            media) _aiwiki_compgen_words "$cur" put ;;
-                            hooks) _aiwiki_compgen_words "$cur" install-agent uninstall-agent install uninstall status doctor ;;
-                            completion) _aiwiki_compgen_words "$cur" bash zsh install ;;
+                            media) _aiwk_compgen_words "$cur" put ;;
+                            hooks) _aiwk_compgen_words "$cur" install-agent uninstall-agent install uninstall status doctor ;;
+                            completion) _aiwk_compgen_words "$cur" bash zsh install ;;
                         esac
                     fi
                 fi
@@ -465,7 +465,7 @@ _aiwiki_completion() {
                         continue
                         ;;
                     -*)
-                        if [[ "$tok" != *=* ]] && _aiwiki_is_value_opt "$tok"; then
+                        if [[ "$tok" != *=* ]] && _aiwk_is_value_opt "$tok"; then
                             if (( i + 1 <= prior_end )) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
                                 i=$((i + 3))
                             else
@@ -484,51 +484,51 @@ _aiwiki_completion() {
                 esac
             done
 
-            _aiwiki_resolve_vault
+            _aiwk_resolve_vault
 
             local handled_opt=0
-            if [[ "$prev" == -* && "$prev" != --help && "$prev" != --json ]] && _aiwiki_is_value_opt "$prev"; then
+            if [[ "$prev" == -* && "$prev" != --help && "$prev" != --json ]] && _aiwk_is_value_opt "$prev"; then
                 if [[ -n "$eq_prefix" ]] || [[ "$cur" != -* ]]; then
                     handled_opt=1
                     case "$prev" in
                         -V|--vault|-o|--output|-f|--file|--rc-file)
                             if [[ "$full_cmd" == "session-start" && ( "$prev" == "-f" || "$prev" == "--format" ) ]]; then
-                                _aiwiki_compgen_words "$cur" agy claude plain
+                                _aiwk_compgen_words "$cur" agy claude plain
                             else
                                 return 0
                             fi
                             ;;
                         --format)
-                            [[ "$full_cmd" == "session-start" ]] && _aiwiki_compgen_words "$cur" agy claude plain
+                            [[ "$full_cmd" == "session-start" ]] && _aiwk_compgen_words "$cur" agy claude plain
                             ;;
                         -p|--path|--prefix)
                             if [[ "$full_cmd" == "index" ]]; then
-                                _aiwiki_complete_vault_paths "$cur" 1 ""
+                                _aiwk_complete_vault_paths "$cur" 1 ""
                             elif [[ "$full_cmd" == "catalog" || "$full_cmd" == "search" ]]; then
-                                _aiwiki_complete_vault_paths "$cur" 0 ""
+                                _aiwk_complete_vault_paths "$cur" 0 ""
                             fi
                             ;;
                         -d|--dir)
-                            [[ "$full_cmd" == "write" ]] && _aiwiki_complete_vault_paths "$cur" 0 ""
+                            [[ "$full_cmd" == "write" ]] && _aiwk_complete_vault_paths "$cur" 0 ""
                             ;;
                         -s|--section|--slug|--shell)
                             if [[ "$full_cmd" == "read" && "$prev" != "--slug" && "$prev" != "--shell" ]]; then
-                                _aiwiki_complete_doc_sections "$cur" "$first_pos"
+                                _aiwk_complete_doc_sections "$cur" "$first_pos"
                             elif [[ "$full_cmd" == "write" && "$prev" != "--section" && "$prev" != "--shell" ]]; then
-                                _aiwiki_complete_vault_paths "$cur" 1 "$dir_opt"
+                                _aiwk_complete_vault_paths "$cur" 1 "$dir_opt"
                             elif [[ "$full_cmd" == "completion install" && "$prev" != "--section" && "$prev" != "--slug" ]]; then
-                                _aiwiki_compgen_words "$cur" bash zsh
+                                _aiwk_compgen_words "$cur" bash zsh
                             fi
                             ;;
                         -m|--mode)
-                            [[ "$full_cmd" == "search" ]] && _aiwiki_compgen_words "$cur" hybrid semantic keyword
+                            [[ "$full_cmd" == "search" ]] && _aiwk_compgen_words "$cur" hybrid semantic keyword
                             ;;
                         -b|--bucket)
-                            [[ "$full_cmd" == "media put" ]] && _aiwiki_complete_media_buckets "$cur"
+                            [[ "$full_cmd" == "media put" ]] && _aiwk_complete_media_buckets "$cur"
                             ;;
                         -t|--target)
                             if [[ "$full_cmd" == "hooks install-agent" || "$full_cmd" == "hooks uninstall-agent" ]]; then
-                                _aiwiki_compgen_words "$cur" agy-global agy-workspace claude-global claude-workspace
+                                _aiwk_compgen_words "$cur" agy-global agy-workspace claude-global claude-workspace
                             fi
                             ;;
                     esac
@@ -538,27 +538,27 @@ _aiwiki_completion() {
             if (( !handled_opt )); then
                 if [[ "$cur" == -* ]]; then
                     case "$full_cmd" in
-                        catalog) _aiwiki_compgen_words "$cur" --vault -V --output -o --prefix -p --markdown --md --json --help ;;
-                        search) _aiwiki_compgen_words "$cur" --vault -V --output -o --mode -m --prefix -p --top-k -k --threshold --explain --json --help ;;
-                        outline) _aiwiki_compgen_words "$cur" --vault -V --output -o --auto-index --raw --json --help ;;
-                        read) _aiwiki_compgen_words "$cur" --vault -V --output -o --section -s --lines -l --json --help ;;
-                        init) _aiwiki_compgen_words "$cur" --vault -V --output -o --no-hooks --json --help ;;
-                        index) _aiwiki_compgen_words "$cur" --vault -V --output -o --path -p --workers -w --full --dry-run --quiet -q --json --help ;;
-                        write) _aiwiki_compgen_words "$cur" --vault -V --output -o --slug -s --dir -d --file -f --content --title --frontmatter-json --patch --if-match --no-index --json --help ;;
-                        lint) _aiwiki_compgen_words "$cur" --vault -V --output -o --fix-links --json --help ;;
-                        vault) _aiwiki_compgen_words "$cur" --vault -V --output -o --help ;;
-                        session-start) _aiwiki_compgen_words "$cur" --vault -V --output -o --format -f --help ;;
-                        "media put") _aiwiki_compgen_words "$cur" --vault -V --output -o --bucket -b --json --help ;;
-                        "hooks install-agent") _aiwiki_compgen_words "$cur" --vault -V --output -o --target -t --json --help ;;
-                        "hooks uninstall-agent") _aiwiki_compgen_words "$cur" --target -t --json --help ;;
-                        "hooks install"|"hooks uninstall"|"hooks status"|"hooks doctor") _aiwiki_compgen_words "$cur" --vault -V --output -o --json --help ;;
-                        "completion bash"|"completion zsh") _aiwiki_compgen_words "$cur" --help ;;
-                        "completion install") _aiwiki_compgen_words "$cur" --shell -s --rc-file --json --help ;;
+                        catalog) _aiwk_compgen_words "$cur" --vault -V --output -o --prefix -p --markdown --md --json --help ;;
+                        search) _aiwk_compgen_words "$cur" --vault -V --output -o --mode -m --prefix -p --top-k -k --threshold --explain --json --help ;;
+                        outline) _aiwk_compgen_words "$cur" --vault -V --output -o --auto-index --raw --json --help ;;
+                        read) _aiwk_compgen_words "$cur" --vault -V --output -o --section -s --lines -l --json --help ;;
+                        init) _aiwk_compgen_words "$cur" --vault -V --output -o --no-hooks --json --help ;;
+                        index) _aiwk_compgen_words "$cur" --vault -V --output -o --path -p --workers -w --full --dry-run --quiet -q --json --help ;;
+                        write) _aiwk_compgen_words "$cur" --vault -V --output -o --slug -s --dir -d --file -f --content --title --frontmatter-json --patch --if-match --no-index --json --help ;;
+                        lint) _aiwk_compgen_words "$cur" --vault -V --output -o --fix-links --json --help ;;
+                        vault) _aiwk_compgen_words "$cur" --vault -V --output -o --help ;;
+                        session-start) _aiwk_compgen_words "$cur" --vault -V --output -o --format -f --help ;;
+                        "media put") _aiwk_compgen_words "$cur" --vault -V --output -o --bucket -b --json --help ;;
+                        "hooks install-agent") _aiwk_compgen_words "$cur" --vault -V --output -o --target -t --json --help ;;
+                        "hooks uninstall-agent") _aiwk_compgen_words "$cur" --target -t --json --help ;;
+                        "hooks install"|"hooks uninstall"|"hooks status"|"hooks doctor") _aiwk_compgen_words "$cur" --vault -V --output -o --json --help ;;
+                        "completion bash"|"completion zsh") _aiwk_compgen_words "$cur" --help ;;
+                        "completion install") _aiwk_compgen_words "$cur" --shell -s --rc-file --json --help ;;
                     esac
                 elif (( pos_count == 0 )); then
                     case "$full_cmd" in
-                        outline|read) _aiwiki_complete_vault_paths "$cur" 1 "" ;;
-                        write) _aiwiki_complete_vault_paths "$cur" 1 "$dir_opt" ;;
+                        outline|read) _aiwk_complete_vault_paths "$cur" 1 "" ;;
+                        write) _aiwk_complete_vault_paths "$cur" 1 "$dir_opt" ;;
                         "media put") return 0 ;;
                     esac
                 fi
@@ -586,14 +586,14 @@ _aiwiki_completion() {
 }
 
 if type compopt >/dev/null 2>&1; then
-    complete -o default -F _aiwiki_completion aiwiki
+    complete -o default -F _aiwk_completion aiwk
 else
-    complete -o default -o nospace -F _aiwiki_completion aiwiki
+    complete -o default -o nospace -F _aiwk_completion aiwk
 fi"""
 
-ZSH_COMPLETION_SCRIPT = r"""#compdef aiwiki
+ZSH_COMPLETION_SCRIPT = r"""#compdef aiwk
 
-_aiwiki_zsh_expand_tilde() {
+_aiwk_zsh_expand_tilde() {
   local p="$1"
   if [[ "$p" == "~" ]]; then
     REPLY="$HOME"
@@ -604,7 +604,7 @@ _aiwiki_zsh_expand_tilde() {
   fi
 }
 
-_aiwiki_zsh_resolve_vault() {
+_aiwk_zsh_resolve_vault() {
   local limit=$((CURRENT - 1))
   local i=2 tok nxt val=""
   while (( i <= limit )); do
@@ -631,15 +631,15 @@ _aiwiki_zsh_resolve_vault() {
   done
 
   if [[ -n "$val" ]]; then
-    _aiwiki_zsh_expand_tilde "$val"
+    _aiwk_zsh_expand_tilde "$val"
     return 0
   fi
   if [[ -n "${AIWIKI_VAULT:-}" ]]; then
-    _aiwiki_zsh_expand_tilde "$AIWIKI_VAULT"
+    _aiwk_zsh_expand_tilde "$AIWIKI_VAULT"
     return 0
   fi
   if [[ -n "${AIWIKI_VAULT_ROOT:-}" ]]; then
-    _aiwiki_zsh_expand_tilde "$AIWIKI_VAULT_ROOT"
+    _aiwk_zsh_expand_tilde "$AIWIKI_VAULT_ROOT"
     return 0
   fi
 
@@ -656,7 +656,7 @@ _aiwiki_zsh_resolve_vault() {
   REPLY="wiki_out"
 }
 
-_aiwiki_zsh_complete_vault_paths() {
+_aiwk_zsh_complete_vault_paths() {
   local cur="$1" include_files="$2" subdir="${3:-}" eq_prefix="${4:-}" vault="$5"
   [[ "$cur" == /* ]] && return 0
   local docs_root="$vault/docs"
@@ -724,7 +724,7 @@ _aiwiki_zsh_complete_vault_paths() {
   (( ${#files[@]} )) && compadd -Q -a files
 }
 
-_aiwiki_zsh_complete_doc_sections() {
+_aiwk_zsh_complete_doc_sections() {
   setopt localoptions extended_glob
   local cur="$1" raw_path="$2" vault="$3"
   [[ -n "$raw_path" ]] || return 0
@@ -825,7 +825,7 @@ _aiwiki_zsh_complete_doc_sections() {
   (( ${#matches[@]} )) && compadd -a matches
 }
 
-_aiwiki_zsh_is_value_opt() {
+_aiwk_zsh_is_value_opt() {
   case "$1" in
     -V|--vault|-o|--output|-p|--prefix|--path|-m|--mode|-k|--top-k|--threshold|-s|--section|--slug|--shell|-l|--lines|-w|--workers|-d|--dir|-f|--file|--format|--content|--title|--frontmatter-json|--if-match|-b|--bucket|-t|--target|--rc-file)
       return 0
@@ -834,7 +834,7 @@ _aiwiki_zsh_is_value_opt() {
   return 1
 }
 
-_aiwiki_completion() {
+_aiwk_completion() {
   local cur="${words[CURRENT]:-}" prev="" eq_prefix=""
   (( CURRENT > 1 )) && prev="${words[CURRENT - 1]}"
   local prior_end=$((CURRENT - 1))
@@ -849,7 +849,7 @@ _aiwiki_completion() {
   while (( i <= prior_end )); do
     tok="${words[i]}"
     if [[ "$tok" == -* ]]; then
-      if [[ "$tok" != *=* ]] && _aiwiki_zsh_is_value_opt "$tok"; then
+      if [[ "$tok" != *=* ]] && _aiwk_zsh_is_value_opt "$tok"; then
         (( i += 2 ))
       else
         (( i += 1 ))
@@ -882,7 +882,7 @@ _aiwiki_completion() {
     if [[ "$cur" == -* ]]; then
       compadd -a root_opts
     else
-      _describe -t commands 'aiwiki commands' root_cmds
+      _describe -t commands 'aiwk commands' root_cmds
     fi
     return 0
   fi
@@ -930,7 +930,7 @@ _aiwiki_completion() {
         (( i += 2 ))
         ;;
       -*)
-        if [[ "$tok" != *=* ]] && _aiwiki_zsh_is_value_opt "$tok"; then
+        if [[ "$tok" != *=* ]] && _aiwk_zsh_is_value_opt "$tok"; then
           (( i += 2 ))
         else
           (( i += 1 ))
@@ -945,10 +945,10 @@ _aiwiki_completion() {
   done
 
   local REPLY=""
-  _aiwiki_zsh_resolve_vault
+  _aiwk_zsh_resolve_vault
   local vault="$REPLY"
 
-  if [[ "$prev" == -* && "$prev" != --help && "$prev" != --json ]] && _aiwiki_zsh_is_value_opt "$prev"; then
+  if [[ "$prev" == -* && "$prev" != --help && "$prev" != --json ]] && _aiwk_zsh_is_value_opt "$prev"; then
     if [[ -n "$eq_prefix" || "$cur" != -* ]]; then
       case "$prev" in
         -V|--vault|-o|--output)
@@ -969,21 +969,21 @@ _aiwiki_completion() {
           ;;
         -p|--path|--prefix)
           if [[ "$full_cmd" == "index" ]]; then
-            _aiwiki_zsh_complete_vault_paths "$cur" 1 "" "$eq_prefix" "$vault"
+            _aiwk_zsh_complete_vault_paths "$cur" 1 "" "$eq_prefix" "$vault"
           elif [[ "$full_cmd" == "catalog" || "$full_cmd" == "search" ]]; then
-            _aiwiki_zsh_complete_vault_paths "$cur" 0 "" "$eq_prefix" "$vault"
+            _aiwk_zsh_complete_vault_paths "$cur" 0 "" "$eq_prefix" "$vault"
           fi
           return 0
           ;;
         -d|--dir)
-          [[ "$full_cmd" == "write" ]] && _aiwiki_zsh_complete_vault_paths "$cur" 0 "" "$eq_prefix" "$vault"
+          [[ "$full_cmd" == "write" ]] && _aiwk_zsh_complete_vault_paths "$cur" 0 "" "$eq_prefix" "$vault"
           return 0
           ;;
         -s|--section|--slug|--shell)
           if [[ "$full_cmd" == "read" && "$prev" != "--slug" && "$prev" != "--shell" ]]; then
-            _aiwiki_zsh_complete_doc_sections "$cur" "$first_pos" "$vault"
+            _aiwk_zsh_complete_doc_sections "$cur" "$first_pos" "$vault"
           elif [[ "$full_cmd" == "write" && "$prev" != "--section" && "$prev" != "--shell" ]]; then
-            _aiwiki_zsh_complete_vault_paths "$cur" 1 "$dir_opt" "$eq_prefix" "$vault"
+            _aiwk_zsh_complete_vault_paths "$cur" 1 "$dir_opt" "$eq_prefix" "$vault"
           elif [[ "$full_cmd" == "completion install" && "$prev" != "--section" && "$prev" != "--slug" ]]; then
             compadd -- bash zsh
           fi
@@ -1040,18 +1040,18 @@ _aiwiki_completion() {
     (( ${#opts[@]} )) && compadd -a opts
   elif (( pos_count == 0 )); then
     case "$full_cmd" in
-      outline|read) _aiwiki_zsh_complete_vault_paths "$cur" 1 "" "" "$vault" ;;
-      write) _aiwiki_zsh_complete_vault_paths "$cur" 1 "$dir_opt" "" "$vault" ;;
+      outline|read) _aiwk_zsh_complete_vault_paths "$cur" 1 "" "" "$vault" ;;
+      write) _aiwk_zsh_complete_vault_paths "$cur" 1 "$dir_opt" "" "$vault" ;;
       "media put") _files ;;
     esac
   fi
 }
 
 if (( $+functions[compdef] )); then
-  compdef _aiwiki_completion aiwiki
+  compdef _aiwk_completion aiwk
 fi
-if [[ "${funcstack[1]:-}" == "_aiwiki" ]]; then
-  _aiwiki_completion "$@"
+if [[ "${funcstack[1]:-}" == "_aiwk" ]]; then
+  _aiwk_completion "$@"
 fi"""
 
 completion_app = typer.Typer(help="生成或安装 Bash / Zsh 命令与 Vault 路径自动补全脚本。")
@@ -1187,7 +1187,7 @@ def _extract_read_path(ctx: typer.Context) -> str | None:
 
 
 def complete_doc_section(ctx: typer.Context, incomplete: str) -> list[str]:
-    """Autocompletion callback for `--section` on `aiwiki read <path>`."""
+    """Autocompletion callback for `--section` on `aiwk read <path>`."""
     raw_path = _extract_read_path(ctx)
     if not raw_path:
         return []
@@ -1227,22 +1227,22 @@ def complete_media_bucket(ctx: typer.Context, incomplete: str) -> list[str]:
 
 
 def complete_search_mode(incomplete: str) -> list[str]:
-    """Autocompletion callback for `aiwiki search --mode`."""
+    """Autocompletion callback for `aiwk search --mode`."""
     return [m for m in SEARCH_MODES if m.startswith(incomplete)]
 
 
 def complete_agent_target(incomplete: str) -> list[str]:
-    """Autocompletion callback for `aiwiki hooks install-agent/uninstall-agent --target`."""
+    """Autocompletion callback for `aiwk hooks install-agent/uninstall-agent --target`."""
     return [t for t in AGENT_HOOK_TARGETS if t.startswith(incomplete)]
 
 
 def complete_session_format(incomplete: str) -> list[str]:
-    """Autocompletion callback for `aiwiki session-start --format`."""
+    """Autocompletion callback for `aiwk session-start --format`."""
     return [f for f in SESSION_FORMAT_CHOICES if f.startswith(incomplete)]
 
 
 def complete_shell_name(incomplete: str) -> list[str]:
-    """Autocompletion callback for `aiwiki completion install --shell`."""
+    """Autocompletion callback for `aiwk completion install --shell`."""
     return [s for s in SUPPORTED_SHELLS if s.startswith(incomplete)]
 
 
@@ -1278,11 +1278,11 @@ def install_shell_completion(
     home_dir = (home or Path.home()).expanduser()
 
     if target_shell == "bash":
-        script_path = home_dir / ".bash_completions" / "aiwiki.sh"
+        script_path = home_dir / ".bash_completions" / "aiwk.sh"
         rc_path = rc_file.expanduser() if rc_file else (home_dir / ".bashrc")
         rc_line = f'source "{script_path}"'
     else:
-        script_path = home_dir / ".zfunc" / "_aiwiki"
+        script_path = home_dir / ".zfunc" / "_aiwk"
         rc_path = rc_file.expanduser() if rc_file else (home_dir / ".zshrc")
         rc_line = "fpath+=~/.zfunc; autoload -Uz compinit; compinit"
 

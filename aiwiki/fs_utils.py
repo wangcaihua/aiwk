@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl, hashlib, json, os, posixpath, re, subprocess, tempfile, time
+import fcntl, hashlib, json, os, posixpath, re, subprocess, tempfile, time, unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterator
 import urllib.parse
@@ -88,7 +88,12 @@ def resolve_vault_doc_path(vault_root: Path | str, raw_path: str) -> tuple[Path,
     return abs_target, normalize_rel_path(rel_posix)
 
 
-def exact_case_doc_exists(vault_root: Path | str, raw_path: str) -> bool:
+def exact_case_doc_exists(
+    vault_root: Path | str,
+    raw_path: str,
+    *,
+    dir_cache: dict[Path, dict[str, str]] | None = None,
+) -> bool:
     """Return True iff `raw_path` exists inside `docs/` with exact case on every path segment."""
     vault = Path(vault_root).resolve()
     abs_p, norm_rel = resolve_vault_doc_path(vault, raw_path)
@@ -96,13 +101,22 @@ def exact_case_doc_exists(vault_root: Path | str, raw_path: str) -> bool:
         return False
     cur = (vault / "docs").resolve()
     for part in Path(norm_rel).parts:
-        try:
-            names = os.listdir(cur)
-        except OSError:
+        norm_part = unicodedata.normalize("NFC", part)
+        names: list[str] | None = None
+        if dir_cache is not None and cur in dir_cache:
+            norm_map = dir_cache[cur]
+        else:
+            try:
+                names = os.listdir(cur)
+            except OSError:
+                return False
+            norm_map = {unicodedata.normalize("NFC", name): name for name in names}
+            if dir_cache is not None:
+                dir_cache[cur] = norm_map
+        if norm_part not in norm_map:
             return False
-        if part not in names:
-            return False
-        cur = cur / part
+        matched = part if (names is not None and part in names) else norm_map[norm_part]
+        cur = cur / matched
     return cur.is_file()
 
 

@@ -39,13 +39,23 @@ def run_lint(*args: Any, **kwargs: Any) -> dict[str, Any]:
     return _run_lint(*args, **kwargs)
 
 
-def _read_write_input(file: Path | None, content: str | None) -> str:
+def _read_write_input(
+    file: Path | None,
+    content: str | None,
+    *,
+    patch: bool = False,
+    has_frontmatter: bool = False,
+) -> str:
     if file is not None:
         if not file.is_file():
             raise typer.BadParameter(f"文件不存在：{file}")
         return file.read_text(encoding="utf-8")
     if content is not None:
         return content
+    if sys.stdin.isatty():
+        if patch and has_frontmatter:
+            return ""
+        raise typer.BadParameter("请通过 --file、--content 或标准输入提供 Markdown 内容。")
     return sys.stdin.read()
 
 
@@ -142,7 +152,7 @@ def index(
 
     try:
         if not (output / "docs").is_dir():
-            raise VaultNotInitializedError(f"{output}/docs 不存在，请先运行 aiwiki init。")
+            raise VaultNotInitializedError(f"{output}/docs 不存在，请先运行 aiwk init。")
         if not quiet and not json_out and not dry_run and sys.stderr.isatty():
             from rich.console import Console
             from rich.progress import (
@@ -239,8 +249,8 @@ def write(
     resolved_target = target_path or slug
     if not resolved_target:
         raise typer.BadParameter("请提供文档相对路径参数（或 --slug）。")
-    body = _read_write_input(file, content)
     fm = _parse_frontmatter_arg(frontmatter_json, title)
+    body = _read_write_input(file, content, patch=patch, has_frontmatter=bool(fm))
     try:
         res = write_markdown(
             output, resolved_target, body, directory=directory,
@@ -289,7 +299,7 @@ def vault(output: VaultOption) -> None:
     """在 Obsidian 中打开 docs 目录。"""
     docs_dir = (output / "docs").resolve()
     if not docs_dir.is_dir():
-        raise typer.BadParameter(f"{docs_dir} 不存在，请先运行 aiwiki init。")
+        raise typer.BadParameter(f"{docs_dir} 不存在，请先运行 aiwk init。")
     try:
         subprocess.run(["open", "-a", "Obsidian", str(docs_dir)], check=True)
     except (subprocess.CalledProcessError, FileNotFoundError):

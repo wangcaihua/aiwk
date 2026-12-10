@@ -120,8 +120,8 @@ class HashEmbeddingProvider:
         return [self.embed(text) for text in texts]
 
 
-class MultimodalEmbeddingProvider:
-    """Volcano Ark /embeddings/multimodal embedding provider with thread pool."""
+class _BaseRemoteEmbeddingProvider:
+    """Shared concurrency, dims-negotiation, and actual-dims tracking for remote embedders."""
 
     def __init__(self, settings: ProviderSettings) -> None:
         self._settings = settings
@@ -129,28 +129,75 @@ class MultimodalEmbeddingProvider:
         self.dims: int = settings.embed_dims
         self._concurrency: int = max(1, settings.embed_concurrency)
         self._max_retries: int = _effective_embed_retries(settings)
+        self._supports_dims: bool = True
+        self._dims_lock = threading.Lock()
         self._semaphore = rpc.get_shared_semaphore("embed", settings.base_url, self._concurrency)
+
+    def _call_with_dims_fallback(
+        self, model: str, payload: dict[str, Any], rpc_fn: Callable[[], Any]
+    ) -> tuple[Any, int, bool]:
+        with self._dims_lock:
+            include_dims = self._supports_dims and rpc.is_dims_supported(self._settings.base_url, model)
+            configured_dims = self.dims
+        if include_dims and self._settings.embed_dims > 0 and configured_dims > 0:
+            payload["dimensions"] = configured_dims
+        dims_fallback = not include_dims
+        with self._semaphore:
+            try:
+                resp = _call_embed_rpc(self._settings, self._max_retries, rpc_fn)
+            except ProviderError as exc:
+                cause = non_retryable_api_error(exc)
+                if (
+                    cause is not None
+                    and exc.status_code == 400
+                    and include_dims
+                    and "dimension" in str(cause).lower()
+                ):
+                    with self._dims_lock:
+                        self._supports_dims = False
+                    rpc.mark_dims_unsupported(self._settings.base_url, model)
+                    dims_fallback = True
+                    payload.pop("dimensions", None)
+                    resp = _call_embed_rpc(self._settings, self._max_retries, rpc_fn)
+                else:
+                    raise
+        return resp, configured_dims, dims_fallback
+
+    def _maybe_record_actual_dims(
+        self, model: str, vec: list[float], configured_dims: int, dims_fallback: bool
+    ) -> None:
+        if dims_fallback or configured_dims <= 0 or self._settings.embed_dims <= 0:
+            actual_dims = len(vec)
+            rpc.record_actual_dims(self._settings.base_url, model, actual_dims)
+            with self._dims_lock:
+                self.dims = actual_dims
+
+
+class MultimodalEmbeddingProvider(_BaseRemoteEmbeddingProvider):
+    """Volcano Ark /embeddings/multimodal embedding provider with thread pool."""
 
     def embed(self, text: str) -> list[float]:
         """Embed a single text via /embeddings/multimodal."""
         model = _require_embed_model(self.model_name)
         client = _get_embed_client(self._settings)
-        body = {
-            "model": model, "input": [{"type": "text", "text": text}],
-            "instructions": RETRIEVAL_INSTRUCTIONS, "encoding_format": "float", "dimensions": self.dims,
+        body: dict[str, Any] = {
+            "model": model,
+            "input": [{"type": "text", "text": text}],
+            "instructions": RETRIEVAL_INSTRUCTIONS,
+            "encoding_format": "float",
         }
-        with self._semaphore:
-            response = _call_embed_rpc(
-                self._settings, self._max_retries,
-                lambda: client.post("/embeddings/multimodal", cast_to=dict, body=body),
-            )
+        response, configured_dims, dims_fallback = self._call_with_dims_fallback(
+            model, body, lambda: client.post("/embeddings/multimodal", cast_to=dict, body=body)
+        )
         try:
             raw_vec = response["data"]["embedding"]
         except (KeyError, TypeError) as exc:
             raise ProviderResponseError(
                 f"Unexpected multimodal embedding response: {response!r}", operation="Embedding"
             ) from exc
-        return _validate_embedding_vector(raw_vec)
+        vec = _validate_embedding_vector(raw_vec)
+        self._maybe_record_actual_dims(model, vec, configured_dims, dims_fallback)
+        return vec
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Embed multiple texts concurrently bounded by embed_concurrency."""
@@ -166,41 +213,20 @@ class MultimodalEmbeddingProvider:
             return list(pool.map(self.embed, texts))
 
 
-class OpenAIEmbeddingProvider:
+class OpenAIEmbeddingProvider(_BaseRemoteEmbeddingProvider):
     """Standard OpenAI /embeddings batch provider with dimensions fallback."""
 
     def __init__(self, settings: ProviderSettings) -> None:
-        self._settings = settings
-        self.model_name: str = (settings.embed_model or "").strip()
-        self.dims: int = settings.embed_dims
-        self._concurrency: int = max(1, settings.embed_concurrency)
+        super().__init__(settings)
         self._batch_size: int = max(1, settings.embed_batch_size)
-        self._max_retries: int = _effective_embed_retries(settings)
-        self._supports_dims: bool = True
-        self._dims_lock = threading.Lock()
-        self._semaphore = rpc.get_shared_semaphore("embed", settings.base_url, self._concurrency)
 
     def _embed_chunk(self, chunk: list[str]) -> list[list[float]]:
         model = _require_embed_model(self.model_name)
         client = _get_embed_client(self._settings)
-        with self._dims_lock:
-            include_dims = self._supports_dims and rpc.is_dims_supported(self._settings.base_url, model)
         kwargs: dict[str, Any] = {"model": model, "input": chunk, "encoding_format": "float"}
-        if include_dims and self.dims > 0:
-            kwargs["dimensions"] = self.dims
-        with self._semaphore:
-            try:
-                resp = _call_embed_rpc(self._settings, self._max_retries, lambda: client.embeddings.create(**kwargs))
-            except ProviderError as exc:
-                cause = non_retryable_api_error(exc)
-                if cause is not None and include_dims and "dimension" in str(cause).lower():
-                    with self._dims_lock:
-                        self._supports_dims = False
-                    rpc.mark_dims_unsupported(self._settings.base_url, model)
-                    kwargs.pop("dimensions", None)
-                    resp = _call_embed_rpc(self._settings, self._max_retries, lambda: client.embeddings.create(**kwargs))
-                else:
-                    raise
+        resp, configured_dims, dims_fallback = self._call_with_dims_fallback(
+            model, kwargs, lambda: client.embeddings.create(**kwargs)
+        )
         data = getattr(resp, "data", None)
         if not isinstance(data, list) or len(data) != len(chunk):
             got = len(data) if isinstance(data, list) else type(data).__name__
@@ -209,7 +235,10 @@ class OpenAIEmbeddingProvider:
                 operation="Embedding",
             )
         ordered = sorted(data, key=lambda item: getattr(item, "index", 0))
-        return [_validate_embedding_vector(getattr(item, "embedding", None), index=i) for i, item in enumerate(ordered)]
+        vecs = [_validate_embedding_vector(getattr(item, "embedding", None), index=i) for i, item in enumerate(ordered)]
+        if vecs:
+            self._maybe_record_actual_dims(model, vecs[0], configured_dims, dims_fallback)
+        return vecs
 
     def embed(self, text: str) -> list[float]:
         """Embed a single text string."""
@@ -278,4 +307,11 @@ def get_embedding_signature(
     ps = _resolve_provider_settings(settings)
     provider_name = _resolve_embed_provider_name(ps)
     provider = get_embedding_provider(ps)
-    return (provider_name, provider.model_name, provider.dims)
+    dims = provider.dims
+    if provider_name in ("openai", "multimodal") and (
+        not rpc.is_dims_supported(ps.base_url, provider.model_name) or dims <= 0
+    ):
+        actual_dims = rpc.get_actual_dims(ps.base_url, provider.model_name)
+        if actual_dims is not None:
+            dims = actual_dims
+    return (provider_name, provider.model_name, dims)

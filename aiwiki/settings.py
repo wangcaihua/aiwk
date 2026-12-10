@@ -227,6 +227,7 @@ class IndexingSettings:
     section_batch_max_chars: int = 6000
     section_batch_max_items: int = 3
     default_workers: int = 12
+    commit_batch_size: int = 20
 
 
 @dataclass(frozen=True)

@@ -7,13 +7,15 @@ from datetime import date
 import fcntl
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 from typing import Any, Iterator
 
 import pytest
 from typer.testing import CliRunner
 
 from aiwiki.cli import app
-from aiwiki.errors import DocumentConflictError
+from aiwiki.errors import DocumentConflictError, InvalidDocPathError, VaultNotInitializedError
 from aiwiki.fs_utils import sha256_text
 from aiwiki.vault import write_markdown
 
@@ -488,3 +490,102 @@ def test_cli_write_if_match_and_timeout_handling(
     r_i_to_rich = runner.invoke(app, ["index", "-o", str(temp_vault)])
     assert r_i_to_rich.exit_code == 1
     assert "Timed out waiting for lock" in r_i_to_rich.output
+
+
+def test_writer_p0_guards_and_frontmatter_only_patch(
+    temp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Reserved & hidden paths (including docs/ prefix bypass) are rejected
+    for bad_path in (
+        "docs/attachments/evil.md",
+        "docs/.obsidian/evil.md",
+        "stylesheets/a.md",
+        ".hidden/a.md",
+        "notes/.secret.md",
+        ".",
+    ):
+        with pytest.raises(InvalidDocPathError):
+            write_markdown(temp_vault, bad_path, "# Bad\n", auto_index=False)
+
+    # 2. Uninitialized vault rejects write_markdown & CLI write without creating docs/ or wiki_out/
+    uninit = tmp_path / "uninit_vault"
+    uninit.mkdir()
+    with pytest.raises(VaultNotInitializedError):
+        write_markdown(uninit, "a.md", "# A\n", auto_index=False)
+    assert not (uninit / "docs").exists()
+
+    monkeypatch.chdir(uninit)
+    monkeypatch.delenv("AIWIKI_VAULT", raising=False)
+    monkeypatch.delenv("AIWIKI_VAULT_ROOT", raising=False)
+    r_uninit = runner.invoke(app, ["write", "a.md", "--content", "# A\n"])
+    assert r_uninit.exit_code == 1
+    assert not (uninit / "wiki_out").exists()
+
+    # 3. Frontmatter-only --patch on TTY does not hang or append trailing blank lines
+    res_init = write_markdown(
+        temp_vault,
+        "notes/fm-patch.md",
+        "# FM Patch\n\nBody paragraph.\n",
+        auto_index=False,
+    )
+    orig_body = Path(res_init["abs_path"]).read_text(encoding="utf-8").split("---\n", 2)[-1]
+
+    import aiwiki.cli.write_cmds as write_cmds
+
+    def _fail_stdin_read() -> str:
+        raise AssertionError("TTY mode must not block on sys.stdin.read()")
+
+    monkeypatch.setattr(
+        write_cmds,
+        "sys",
+        SimpleNamespace(
+            stdin=SimpleNamespace(isatty=lambda: True, read=_fail_stdin_read),
+            stderr=sys.stderr,
+        ),
+    )
+    r_fm_patch = runner.invoke(
+        app,
+        [
+            "write",
+            "-o",
+            str(temp_vault),
+            "notes/fm-patch.md",
+            "--frontmatter-json",
+            '{"feishu_doc_token": "tok123"}',
+            "--patch",
+            "--no-index",
+            "--json",
+        ],
+    )
+    assert r_fm_patch.exit_code == 0, r_fm_patch.output
+    payload_fm = json.loads(r_fm_patch.output)
+    assert payload_fm["frontmatter"]["feishu_doc_token"] == "tok123"
+    patched_text = Path(res_init["abs_path"]).read_text(encoding="utf-8")
+    assert patched_text.endswith("Body paragraph.\n")
+    assert not patched_text.endswith("\n\n")
+    assert patched_text.split("---\n", 2)[-1] == orig_body
+
+    # Non-patch TTY call without --file/--content fails fast without reading stdin
+    r_tty_missing = runner.invoke(
+        app,
+        ["write", "-o", str(temp_vault), "notes/fm-patch.md"],
+    )
+    assert r_tty_missing.exit_code != 0
+    monkeypatch.undo()
+
+    # 4. auto_index warnings (with empty failed) must set indexed=False and index_warning
+    import aiwiki.indexing as idx_pkg
+
+    monkeypatch.setattr(
+        idx_pkg,
+        "index_vault",
+        lambda *a, **kw: {
+            "failed": [],
+            "warnings": ["Skipped committing notes/warn-stale.md: file modified on disk."],
+        },
+    )
+    res_warn = write_markdown(
+        temp_vault, "notes/warn-stale.md", "# Stale\n\nBody.\n", auto_index=True
+    )
+    assert res_warn["indexed"] is False
+    assert "Skipped committing" in res_warn["index_warning"]

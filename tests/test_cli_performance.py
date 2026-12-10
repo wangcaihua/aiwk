@@ -138,7 +138,7 @@ def test_fast_catalog_main_outputs_and_errors(
     monkeypatch.setattr(cli_pkg, "app", lambda: called.append("typer"))
     assert entry.main(["catalog", "--help"]) == 0
     assert entry.main(["write", "--help"]) == 0
-    monkeypatch.setenv("_AIWIKI_COMPLETE", "complete_zsh")
+    monkeypatch.setenv("_AIWK_COMPLETE", "complete_zsh")
     assert entry.main(["catalog", "-V", str(vault)]) == 0
     assert called == ["typer", "typer", "typer"]
 

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import re
-from typing import Any
+from typing import Any, TypeVar
 
 from aiwiki.errors import ProviderResponseError
 from aiwiki.parsing import FoldUnit, ParsedDocumentTree
 from aiwiki.settings import IndexingSettings, ProviderSettings, Settings
 
 _PREFIX_RE = re.compile(r"^(?:摘要|总结|概述|summary)\s*[:：]\s*", flags=re.IGNORECASE)
+_T = TypeVar("_T")
 
 
 def chat_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -114,15 +116,55 @@ def _summarize_single_section(
     unit: FoldUnit,
     settings: Settings | None,
 ) -> tuple[str, str]:
-    single_text = chat_text_sync(
-        _SECTION_SINGLE_SYSTEM_PROMPT,
-        f"文档：{doc_title}\n章节：{unit.heading_path}\n\n{_truncate_head_tail(unit.raw_text, max_chars=4000)}",
-        temperature=0.2,
-        max_tokens=320,
-        settings=settings,
-    )
+    try:
+        single_text = chat_text_sync(
+            _SECTION_SINGLE_SYSTEM_PROMPT,
+            f"文档：{doc_title}\n章节：{unit.heading_path}\n\n{_truncate_head_tail(unit.raw_text, max_chars=4000)}",
+            temperature=0.2,
+            max_tokens=320,
+            settings=settings,
+        )
+    except ProviderResponseError:
+        return unit.section_key, fallback_extractive_summary(unit.raw_text)
     summary = clean_one_line_summary(single_text) or fallback_extractive_summary(unit.raw_text)
     return unit.section_key, summary
+
+
+def _attach_partial_summaries(exc: BaseException, results: dict[str, str]) -> None:
+    """Merge already-completed summaries with any nested partial summaries onto exc."""
+    nested = getattr(exc, "_partial_summaries", None)
+    merged = {**results, **(nested if isinstance(nested, dict) else {})}
+    if merged:
+        setattr(exc, "_partial_summaries", merged)
+
+
+def _run_parallel_summary_map(
+    max_workers: int,
+    fn: Callable[[_T], dict[str, str]],
+    items: list[_T],
+    results: dict[str, str],
+) -> None:
+    """Execute fn across items in a bounded pool, cancelling queued work on failure."""
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    futures: list[Any] = []
+    try:
+        futures = [pool.submit(fn, item) for item in items]
+        for fut in as_completed(futures):
+            results.update(fut.result())
+    except BaseException as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for fut in futures:
+            if fut.done() and not fut.cancelled():
+                try:
+                    results.update(fut.result())
+                except BaseException as fut_exc:
+                    fut_partial = getattr(fut_exc, "_partial_summaries", None)
+                    if isinstance(fut_partial, dict):
+                        results.update(fut_partial)
+        _attach_partial_summaries(exc, results)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
 
 def _summarize_section_batch(
@@ -162,17 +204,25 @@ def _summarize_section_batch(
 
     missing = [u for u in batch if u.section_key not in batch_results]
     if missing:
+        def _single_as_dict(unit: FoldUnit) -> dict[str, str]:
+            key, summary = _summarize_single_section(doc_title, unit, settings)
+            return {key: summary}
+
         if len(missing) > 1 and max_workers > 1:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as pool:
-                for key, summary in pool.map(
-                    lambda u: _summarize_single_section(doc_title, u, settings),
-                    missing,
-                ):
-                    batch_results[key] = summary
+            _run_parallel_summary_map(
+                min(max_workers, len(missing)),
+                _single_as_dict,
+                missing,
+                batch_results,
+            )
         else:
-            for u in missing:
-                key, summary = _summarize_single_section(doc_title, u, settings)
-                batch_results[key] = summary
+            try:
+                for u in missing:
+                    key, summary = _summarize_single_section(doc_title, u, settings)
+                    batch_results[key] = summary
+            except BaseException as exc:
+                _attach_partial_summaries(exc, batch_results)
+                raise
     return batch_results
 
 
@@ -199,20 +249,22 @@ def default_batch_section_summarizer(
     )
     results: dict[str, str] = {}
     if len(batches) <= 1 or llm_conc <= 1:
-        for batch in batches:
-            results.update(
-                _summarize_section_batch(doc_title, batch, settings, max_workers=llm_conc)
-            )
+        try:
+            for batch in batches:
+                results.update(
+                    _summarize_section_batch(doc_title, batch, settings, max_workers=llm_conc)
+                )
+        except BaseException as exc:
+            _attach_partial_summaries(exc, results)
+            raise
         return results
 
-    with ThreadPoolExecutor(max_workers=min(llm_conc, len(batches))) as pool:
-        for batch_res in pool.map(
-            lambda batch: _summarize_section_batch(
-                doc_title, batch, settings, max_workers=llm_conc
-            ),
-            batches,
-        ):
-            results.update(batch_res)
+    _run_parallel_summary_map(
+        min(llm_conc, len(batches)),
+        lambda batch: _summarize_section_batch(doc_title, batch, settings, max_workers=llm_conc),
+        batches,
+        results,
+    )
     return results
 
 
@@ -256,11 +308,14 @@ def default_doc_summarizer(
     if isinstance(resp, dict) and isinstance(resp.get("summary"), str) and resp["summary"].strip():
         return clean_one_line_summary(resp["summary"])
 
-    txt = chat_text_sync(
-        "请用 2~4 句（100~220字）高信息密度中文概括该文档覆盖的核心技术概念、机制与结论：",
-        digest,
-        temperature=0.2,
-        max_tokens=400,
-        settings=settings,
-    )
-    return clean_one_line_summary(txt) or fallback_extractive_summary(tree.body, 200)
+    try:
+        txt = chat_text_sync(
+            "请用 2~4 句（100~220字）高信息密度中文概括该文档覆盖的核心技术概念、机制与结论：",
+            digest,
+            temperature=0.2,
+            max_tokens=400,
+            settings=settings,
+        )
+    except ProviderResponseError:
+        return fallback_extractive_summary(tree.body, 200) or tree.title
+    return clean_one_line_summary(txt) or fallback_extractive_summary(tree.body, 200) or tree.title

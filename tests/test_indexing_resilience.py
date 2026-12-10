@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import sqlite3
 import threading
+import unicodedata
 
 import pytest
 
@@ -377,7 +379,7 @@ def test_b6_outline_stale_detection(
     out_stale = build_document_outline(temp_vault, "note.md", auto_index=False)
     assert out_stale["indexed"] is True
     assert out_stale["stale"] is True
-    assert "> **[索引已过期]** 原文已变更，以下摘要可能滞后，建议运行 `aiwiki index -p note.md`。" in out_stale["outline_markdown"]
+    assert "> **[索引已过期]** 原文已变更，以下摘要可能滞后，建议运行 `aiwk index -p note.md`。" in out_stale["outline_markdown"]
 
     # auto_index=True clears staleness
     out_healed = build_document_outline(temp_vault, "note.md", auto_index=True)
@@ -999,7 +1001,7 @@ def test_move_edge_cases_embed_drift_summary_drift_failure_dry_run_tiebreak_empt
     assert res_stage2_edit["stats"]["sections_reused_exact"] == 1
     assert res_stage2_edit["stats"]["sections_summarized"] == 1
 
-    # Move + Phase 2 failure -> Phase 4 reconciliation purges nonexistent dest4 from all tables; retry creates dest5
+    # Move + Phase 2 failure -> Fix #3B preserves dest4/shared.md so retry reuses Alpha & Beta
     gamma_text = (
         "Persistent kernel scheduling binds threadblocks across streaming multiprocessors "
         "to amortize prologue latency across waves. " * 3
@@ -1020,24 +1022,30 @@ def test_move_edge_cases_embed_drift_summary_drift_failure_dry_run_tiebreak_empt
     assert len(res_fail["failed"]) == 1
     assert res_fail["failed"][0]["path"] == "dest5/shared.md"
     assert res_fail["moved"] == []
-    assert "dest4/shared.md" in res_fail["deleted"]
-    assert "dest4/shared.md" in res_fail["reconciled"]["deleted"]
+    assert res_fail["deleted"] == []
+    assert res_fail["reconciled"]["deleted"] == []
     with IndexStore(vault, create_if_missing=False) as store:
-        assert store.get_doc("dest4/shared.md") is None
+        assert store.get_doc("dest4/shared.md") is not None
         assert store.get_doc("dest5/shared.md") is None
-        assert store.get_section_summaries("dest4/shared.md") == {}
-    with sqlite3.connect(str(vault / ".aiwiki" / "index.db")) as conn:
-        assert conn.execute("SELECT count(*) FROM section_summaries WHERE doc_path = 'dest4/shared.md'").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM section_fts WHERE doc_path = 'dest4/shared.md'").fetchone()[0] == 0
+        assert sorted(store.get_section_summaries("dest4/shared.md").keys()) == ["h2:Alpha", "h2:Beta"]
 
-    # Retry with working LLM cleanly creates dest5/shared.md
+    # Retry with working LLM moves dest4/shared.md -> dest5/shared.md reusing Alpha and Beta
     monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", orig_sec_fn)
     res_retry = index_vault(vault)
     assert res_retry["failed"] == []
-    assert res_retry["created"] == ["dest5/shared.md"]
+    assert res_retry["moved"] == [{"from": "dest4/shared.md", "to": "dest5/shared.md"}]
+    assert res_retry["created"] == []
+    assert res_retry["deleted"] == []
+    assert res_retry["stats"]["sections_reused_exact"] == 2
+    assert res_retry["stats"]["sections_summarized"] == 1
     with IndexStore(vault, create_if_missing=False) as store:
         assert store.get_doc("dest4/shared.md") is None
         assert store.get_doc("dest5/shared.md") is not None
+        assert sorted(store.get_section_summaries("dest5/shared.md").keys()) == [
+            "h2:Alpha",
+            "h2:Beta",
+            "h2:Gamma",
+        ]
 
 
 def test_case_only_rename_on_case_insensitive_fs_no_ghost_records(
@@ -1427,6 +1435,7 @@ def test_reconciliation_is_noop_when_already_in_sync(
     assert res1["reconciled"] == {
         "deleted": [],
         "created": [],
+        "moved": [],
         "rebuilt": [],
         "orphan_sections_purged": 0,
         "orphan_fts_purged": 0,
@@ -1441,6 +1450,7 @@ def test_reconciliation_is_noop_when_already_in_sync(
     assert res2["reconciled"] == {
         "deleted": [],
         "created": [],
+        "moved": [],
         "rebuilt": [],
         "orphan_sections_purged": 0,
         "orphan_fts_purged": 0,
@@ -1452,8 +1462,401 @@ def test_reconciliation_is_noop_when_already_in_sync(
     assert res3["reconciled"] == {
         "deleted": [],
         "created": [],
+        "moved": [],
         "rebuilt": [],
         "orphan_sections_purged": 0,
         "orphan_fts_purged": 0,
     }
+
+
+def test_reconciliation_live_sha_recheck_skips_concurrent_db_update(
+    tmp_path: Path, offline_providers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #1: concurrent DB+disk update during Phase 2 on a skipped doc does not trigger Phase 4 rebuild."""
+    monkeypatch.setenv("EMBED_DIMS", "16")
+    vault = _scaffold_vault(tmp_path / "vault_fix1_live_sha")
+    docs_dir = vault / "docs"
+    long_sec = (
+        "Concurrent writer updates both markdown on disk and SQLite doc_index during Phase 2 "
+        "so Phase 4 re-reads live disk and sees db_sha equals live_sha. " * 4
+    )
+    keep_p = docs_dir / "keep.md"
+    trig_p = docs_dir / "trigger.md"
+    keep_p.write_text(f"# Keep\n\n## Alpha\n\n{long_sec}\n", encoding="utf-8")
+    trig_p.write_text(f"# Trigger\n\n## Beta\n\n{long_sec}\n", encoding="utf-8")
+    assert sorted(index_vault(vault)["created"]) == ["keep.md", "trigger.md"]
+
+    # Modify trigger.md so Phase 2 runs only on trigger.md while keep.md is in skipped_docs.
+    trig_p.write_text(
+        f"# Trigger\n\n## Beta\n\n{long_sec}\n\n## Gamma\n\n{long_sec}\n",
+        encoding="utf-8",
+    )
+
+    llm_calls: list[str] = []
+    orig_batch_sec = pipeline_mod.default_batch_section_summarizer
+    orig_doc_sum = pipeline_mod.default_doc_summarizer
+    orig_embed_text = embeddings_mod.embed_text
+    orig_embed_texts = embeddings_mod.embed_texts
+
+    new_keep_raw = f"# Keep Updated Concurrently\n\n## Alpha\n\n{long_sec}\n\n## Added\n\n{long_sec}\n"
+    new_keep_sha = sha256_text(new_keep_raw)
+    concurrent_done = False
+
+    def spy_batch_sec(title: str, units: list[FoldUnit], *, settings=None):
+        nonlocal concurrent_done
+        llm_calls.append(f"sec:{title}")
+        if title == "Keep Updated Concurrently":
+            raise AssertionError("Phase 4 must not rebuild keep.md after concurrent DB+disk sync")
+        if title == "Trigger" and not concurrent_done:
+            concurrent_done = True
+            keep_p.write_text(new_keep_raw, encoding="utf-8")
+            with IndexStore(vault, create_if_missing=False) as store:
+                doc = store.get_doc("keep.md")
+                assert doc is not None
+                store.upsert_doc(
+                    replace(doc, title="Keep Updated Concurrently", file_sha256=new_keep_sha),
+                    list(store.get_section_summaries("keep.md").values()),
+                )
+        return orig_batch_sec(title, units, settings=settings)
+
+    def spy_doc_sum(tree, sec_map, *, settings=None):
+        llm_calls.append(f"doc:{tree.title}")
+        if tree.title == "Keep Updated Concurrently":
+            raise AssertionError("Phase 4 must not call doc summarizer on keep.md")
+        return orig_doc_sum(tree, sec_map, settings=settings)
+
+    embed_calls: list[str] = []
+
+    def spy_embed_text(text: str, *, settings=None):
+        embed_calls.append(text)
+        if "Keep Updated Concurrently" in text:
+            raise AssertionError("Phase 4 must not embed keep.md")
+        return orig_embed_text(text, settings=settings)
+
+    def spy_embed_texts(texts: list[str], *, settings=None):
+        embed_calls.extend(texts)
+        if any("Keep Updated Concurrently" in t for t in texts):
+            raise AssertionError("Phase 4 must not batch-embed keep.md")
+        return orig_embed_texts(texts, settings=settings)
+
+    monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", spy_batch_sec)
+    monkeypatch.setattr(pipeline_mod, "default_doc_summarizer", spy_doc_sum)
+    monkeypatch.setattr(embeddings_mod, "embed_text", spy_embed_text)
+    monkeypatch.setattr(embeddings_mod, "embed_texts", spy_embed_texts)
+
+    res = index_vault(vault, workers=1)
+    assert concurrent_done is True
+    assert res["failed"] == []
+    assert res["updated"] == ["trigger.md"]
+    assert res["skipped"] == ["keep.md"]
+    assert res["reconciled"]["rebuilt"] == []
+    assert llm_calls == ["sec:Trigger", "doc:Trigger"]
+    assert len(embed_calls) > 0
+    assert not any("Keep Updated Concurrently" in t for t in embed_calls)
+    with IndexStore(vault, create_if_missing=False) as store:
+        d_keep = store.get_doc("keep.md")
+        assert d_keep is not None
+        assert d_keep.file_sha256 == new_keep_sha
+
+
+def test_reconciliation_matches_moved_doc_before_deleting_extra_db_docs(
+    tmp_path: Path, offline_providers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #2: Phase 4 matches moved docs before deleting extra_db_docs with zero LLM/Embedding calls."""
+    monkeypatch.setenv("EMBED_DIMS", "16")
+    vault = _scaffold_vault(tmp_path / "vault_fix2_rec_move")
+    docs_dir = vault / "docs"
+    long_sec = (
+        "Phase 4 reconciliation must match moved documents across missing_paths and extra_db_docs "
+        "before deleting extra DB rows so summaries and embeddings survive mid-run moves. " * 4
+    )
+    src = docs_dir / "old_dir" / "note.md"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text(f"# Moved Note\n\n## Alpha\n\n{long_sec}\n", encoding="utf-8")
+    assert index_vault(vault)["created"] == ["old_dir/note.md"]
+
+    with IndexStore(vault, create_if_missing=False) as store:
+        orig_doc = store.get_doc("old_dir/note.md")
+        assert orig_doc is not None
+        orig_summary = orig_doc.doc_summary
+        orig_blob = orig_doc.embedding_blob
+        orig_secs = store.get_section_summaries("old_dir/note.md")
+
+    # Move file on disk AND simulate _discover_targets missing both old deleted and new file.
+    dst = docs_dir / "new_dir" / "note.md"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src.rename(dst)
+    monkeypatch.setattr(pipeline_mod, "_discover_targets", lambda _v, _s, _p: ([], []))
+    _forbid_llm_and_embed(monkeypatch)
+
+    res = index_vault(vault)
+    assert res["failed"] == []
+    assert res["moved"] == [{"from": "old_dir/note.md", "to": "new_dir/note.md"}]
+    assert res["reconciled"]["moved"] == [{"from": "old_dir/note.md", "to": "new_dir/note.md"}]
+    assert res["reconciled"]["deleted"] == []
+    assert res["reconciled"]["created"] == []
+    assert res["created"] == []
+    assert res["deleted"] == []
+    assert res["l1_reused"] == ["new_dir/note.md"]
+    assert res["stats"]["l1_summaries_generated"] == 0
+    assert res["stats"]["l1_embeddings_generated"] == 0
+
+    with IndexStore(vault, create_if_missing=False) as store:
+        assert store.get_doc("old_dir/note.md") is None
+        moved_doc = store.get_doc("new_dir/note.md")
+        assert moved_doc is not None
+        assert moved_doc.top_dir == "new_dir"
+        assert moved_doc.doc_summary == orig_summary
+        assert moved_doc.embedding_blob == orig_blob
+        new_secs = store.get_section_summaries("new_dir/note.md")
+        assert new_secs["h2:Alpha"].summary == orig_secs["h2:Alpha"].summary
+        assert new_secs["h2:Alpha"].embedding_blob == orig_secs["h2:Alpha"].embedding_blob
+
+    from io import StringIO
+    from rich.console import Console
+
+    buf = StringIO()
+    has_err = pipeline_mod.render_index_output(
+        res, full=False, dry_run=False, console=Console(file=buf, force_terminal=False)
+    )
+    assert has_err is False
+    assert "保底对齐：" in buf.getvalue()
+    assert "moved=1" in buf.getvalue()
+
+
+def test_move_preserves_old_path_on_phase2_failure_and_phase3_stale_race(
+    tmp_path: Path, offline_providers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #3B: failed Phase 2 move and staled Phase 3 move both preserve old_path for retry cache reuse."""
+    monkeypatch.setenv("EMBED_DIMS", "16")
+    vault = _scaffold_vault(tmp_path / "vault_fix3b")
+    docs_dir = vault / "docs"
+    sec_a = (
+        "Distributed tensor parallelism partitions attention heads across GPUs cleanly "
+        "and overlaps all-reduce communication with MLP matrix multiplications. " * 4
+    )
+    sec_b = (
+        "Pipeline parallelism splits transformer layers across stages and schedules microbatches "
+        "in a one-forward-one-backward order to bound memory. " * 4
+    )
+    sec_g = (
+        "Persistent kernel scheduling binds threadblocks across streaming multiprocessors "
+        "to amortize prologue latency across waves. " * 3
+    )
+    sec_d = (
+        "Asynchronous copy engines overlap shared memory staging with tensor core "
+        "matrix multiply-accumulate operations across pipeline stages. " * 3
+    )
+
+    p1 = docs_dir / "src1" / "guide.md"
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    p1.write_text(f"# Guide\n\n## Alpha\n\n{sec_a}\n\n## Beta\n\n{sec_b}\n", encoding="utf-8")
+    assert index_vault(vault)["created"] == ["src1/guide.md"]
+
+    # Case A: Move src1/guide.md -> dst1/guide.md with new Gamma section, fail LLM in Phase 2
+    p2 = docs_dir / "dst1" / "guide.md"
+    p2.parent.mkdir(parents=True, exist_ok=True)
+    p1.unlink()
+    p2.write_text(
+        f"# Guide\n\n## Alpha\n\n{sec_a}\n\n## Beta\n\n{sec_b}\n\n## Gamma\n\n{sec_g}\n",
+        encoding="utf-8",
+    )
+
+    orig_sec_fn = pipeline_mod.default_batch_section_summarizer
+
+    def failing_sec_fn(*_a, **_kw):
+        raise RuntimeError("Phase 2 LLM outage")
+
+    monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", failing_sec_fn)
+    res_p2_fail = index_vault(vault)
+    assert len(res_p2_fail["failed"]) == 1
+    assert res_p2_fail["failed"][0]["path"] == "dst1/guide.md"
+    assert res_p2_fail["moved"] == []
+    assert res_p2_fail["deleted"] == []
+    assert res_p2_fail["reconciled"]["deleted"] == []
+    with IndexStore(vault, create_if_missing=False) as store:
+        assert store.get_doc("src1/guide.md") is not None
+        assert store.get_doc("dst1/guide.md") is None
+
+    # Retry Case A -> moves src1/guide.md -> dst1/guide.md reusing Alpha & Beta
+    monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", orig_sec_fn)
+    res_p2_retry = index_vault(vault)
+    assert res_p2_retry["failed"] == []
+    assert res_p2_retry["moved"] == [{"from": "src1/guide.md", "to": "dst1/guide.md"}]
+    assert res_p2_retry["stats"]["sections_reused_exact"] == 2
+    assert res_p2_retry["stats"]["sections_summarized"] == 1
+
+    # Case B: Move dst1/guide.md -> dst2/guide.md with new Delta section, mutate dst2/guide.md mid-run (Phase 3 stale)
+    p3 = docs_dir / "dst2" / "guide.md"
+    p3.parent.mkdir(parents=True, exist_ok=True)
+    p2.unlink()
+    p3.write_text(
+        f"# Guide\n\n## Alpha\n\n{sec_a}\n\n## Beta\n\n{sec_b}\n\n## Gamma\n\n{sec_g}\n\n## Delta\n\n{sec_d}\n",
+        encoding="utf-8",
+    )
+
+    raced = False
+
+    def racing_sec_fn(title: str, units: list[FoldUnit], *, settings=None):
+        nonlocal raced
+        if not raced:
+            raced = True
+            p3.write_text(
+                f"# Guide\n\n## Alpha\n\n{sec_a}\n\n## Beta\n\n{sec_b}\n\n## Gamma\n\n{sec_g}\n\n"
+                f"## Delta\n\n{sec_d}\n\nConcurrent edit during Phase 2.\n",
+                encoding="utf-8",
+            )
+        return orig_sec_fn(title, units, settings=settings)
+
+    monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", racing_sec_fn)
+    res_stale = index_vault(vault, workers=1)
+    assert raced is True
+    assert res_stale["moved"] == []
+    assert res_stale["deleted"] == []
+    assert res_stale["reconciled"]["deleted"] == []
+    assert any("dst2/guide.md" in w for w in res_stale["warnings"])
+    with IndexStore(vault, create_if_missing=False) as store:
+        assert store.get_doc("dst1/guide.md") is not None
+        assert store.get_doc("dst2/guide.md") is None
+
+    # Retry Case B -> moves dst1/guide.md -> dst2/guide.md reusing Alpha, Beta, Gamma
+    monkeypatch.setattr(pipeline_mod, "default_batch_section_summarizer", orig_sec_fn)
+    res_stale_retry = index_vault(vault)
+    assert res_stale_retry["failed"] == []
+    assert res_stale_retry["moved"] == [{"from": "dst1/guide.md", "to": "dst2/guide.md"}]
+    assert res_stale_retry["created"] == []
+    assert res_stale_retry["deleted"] == []
+    assert res_stale_retry["stats"]["sections_reused_exact"] == 3
+    assert res_stale_retry["stats"]["sections_summarized"] == 1
+    with IndexStore(vault, create_if_missing=False) as store:
+        assert store.get_doc("dst1/guide.md") is None
+        assert store.get_doc("dst2/guide.md") is not None
+
+
+def test_exact_case_doc_exists_unicode_nfc_nfd_and_case_sensitivity(temp_vault: Path) -> None:
+    """Fix #5: exact_case_doc_exists treats NFC and NFD filenames as equivalent while rejecting case mismatches."""
+    docs_dir = temp_vault / "docs"
+    nfc_file = unicodedata.normalize("NFC", "caf\u00e9.md")
+    nfd_file = unicodedata.normalize("NFD", "caf\u00e9.md")
+    (docs_dir / nfc_file).write_text("# Cafe\n\nEspresso.\n", encoding="utf-8")
+
+    nested_dir = docs_dir / unicodedata.normalize("NFD", "r\u00e9sum\u00e9")
+    nested_dir.mkdir(parents=True, exist_ok=True)
+    (nested_dir / unicodedata.normalize("NFD", "na\u00efve.md")).write_text("# Naive\n\nBody.\n", encoding="utf-8")
+
+    assert exact_case_doc_exists(temp_vault, nfc_file) is True
+    assert exact_case_doc_exists(temp_vault, nfd_file) is True
+    assert exact_case_doc_exists(temp_vault, "Caf\u00e9.md") is False
+    assert exact_case_doc_exists(temp_vault, unicodedata.normalize("NFD", "Caf\u00e9.md")) is False
+
+    nfc_nested = unicodedata.normalize("NFC", "r\u00e9sum\u00e9/na\u00efve.md")
+    nfd_nested = unicodedata.normalize("NFD", "r\u00e9sum\u00e9/na\u00efve.md")
+    assert exact_case_doc_exists(temp_vault, nfc_nested) is True
+    assert exact_case_doc_exists(temp_vault, nfd_nested) is True
+    assert exact_case_doc_exists(temp_vault, "R\u00e9sum\u00e9/na\u00efve.md") is False
+    assert exact_case_doc_exists(temp_vault, "missing.md") is False
+
+
+def test_purge_orphan_sections_skips_write_transaction_when_clean(
+    tmp_path: Path, offline_providers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #6: purge_orphan_sections avoids DELETE and write transactions when no orphans exist."""
+    monkeypatch.setenv("EMBED_DIMS", "16")
+    vault = _scaffold_vault(tmp_path / "vault_fix6_purge")
+    (vault / "docs" / "clean.md").write_text("# Clean\n\n## Sec\n\nBody.\n", encoding="utf-8")
+    assert index_vault(vault)["created"] == ["clean.md"]
+
+    with IndexStore(vault, create_if_missing=False) as store:
+        assert store._conn is not None
+        traced_sql: list[str] = []
+        store._conn.set_trace_callback(traced_sql.append)
+
+        assert store.purge_orphan_sections() == (0, 0)
+        assert store._conn.in_transaction is False
+        assert any("SELECT 1 FROM section_summaries" in sql for sql in traced_sql)
+        assert any("SELECT 1 FROM section_fts" in sql for sql in traced_sql)
+        assert not any(
+            kw in sql.upper() for sql in traced_sql for kw in ("DELETE", "BEGIN", "COMMIT", "UPDATE", "INSERT", "REPLACE")
+        )
+
+        # Inject orphan in section_summaries only
+        store._conn.set_trace_callback(None)
+        with store._conn:
+            store._conn.execute("PRAGMA foreign_keys = OFF")
+            store._conn.execute(
+                "INSERT INTO section_summaries (doc_path, section_key, heading_path, level, "
+                "anchor_norm_sha, anchor_norm_text, char_count, is_summarized, summary, updated_at, raw_text) "
+                "VALUES ('orphan1.md', 'h2:O1', 'O1', 2, 'sha', 'txt', 10, 1, 'sum', '2026-01-01T00:00:00Z', 'raw')"
+            )
+        traced_sql.clear()
+        store._conn.set_trace_callback(traced_sql.append)
+        assert store.purge_orphan_sections() == (1, 0)
+        assert any("DELETE FROM section_summaries" in sql for sql in traced_sql)
+        assert not any("DELETE FROM section_fts" in sql for sql in traced_sql)
+
+        # Inject orphan in section_fts only
+        store._conn.set_trace_callback(None)
+        with store._conn:
+            store._conn.execute(
+                "INSERT INTO section_fts (doc_path, section_key, heading_path, tokenized_text) "
+                "VALUES ('orphan2.md', 'h2:O2', 'O2', 'orphan fts')"
+            )
+        traced_sql.clear()
+        store._conn.set_trace_callback(traced_sql.append)
+        assert store.purge_orphan_sections() == (0, 1)
+        assert not any("DELETE FROM section_summaries" in sql for sql in traced_sql)
+        assert any("DELETE FROM section_fts" in sql for sql in traced_sql)
+
+        # Clean again -> back to zero-write fast path
+        traced_sql.clear()
+        assert store.purge_orphan_sections() == (0, 0)
+        assert store._conn.in_transaction is False
+        assert not any(
+            kw in sql.upper() for sql in traced_sql for kw in ("DELETE", "BEGIN", "COMMIT", "UPDATE", "INSERT", "REPLACE")
+        )
+
+
+def test_reconciliation_failed_sha_mismatch_not_in_skipped(
+    tmp_path: Path, offline_providers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #7: a sha_mismatch_paths doc failing during Phase 4 rebuild appears in failed and not skipped."""
+    monkeypatch.setenv("EMBED_DIMS", "16")
+    vault = _scaffold_vault(tmp_path / "vault_fix7_failed_not_skipped")
+    docs_dir = vault / "docs"
+    long_sec = (
+        "Phase 4 rebuild failures on sha-mismatched documents must be removed from skipped "
+        "so callers never see the same path in both skipped and failed. " * 4
+    )
+    (docs_dir / "ok.md").write_text(f"# OK\n\n## Alpha\n\n{long_sec}\n", encoding="utf-8")
+    drift = docs_dir / "drift.md"
+    drift.write_text(f"# Drift\n\n## Alpha\n\n{long_sec}\n", encoding="utf-8")
+    assert sorted(index_vault(vault)["created"]) == ["drift.md", "ok.md"]
+
+    drift.write_text(
+        f"# Drift Updated\n\n## Alpha\n\n{long_sec}\n\n## New Section\n\n{long_sec}\n",
+        encoding="utf-8",
+    )
+    orig_prepare = pipeline_mod._prepare_work_items
+
+    def buggy_prepare(*args, **kwargs):
+        work_items, skipped, failed, phase1_shas = orig_prepare(*args, **kwargs)
+        kept = [it for it in work_items if it.rel_path != "drift.md"]
+        if "drift.md" not in skipped:
+            skipped.append("drift.md")
+        return kept, skipped, failed, phase1_shas
+
+    monkeypatch.setattr(pipeline_mod, "_prepare_work_items", buggy_prepare)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "default_batch_section_summarizer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Phase 4 rebuild LLM failure")),
+    )
+
+    res = index_vault(vault)
+    assert len(res["failed"]) == 1
+    assert res["failed"][0]["path"] == "drift.md"
+    assert "drift.md" not in res["skipped"]
+    assert res["skipped"] == ["ok.md"]
+    assert res["reconciled"]["rebuilt"] == []
+    assert res["updated"] == []
 

@@ -23,6 +23,7 @@ _CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE: dict[tuple[str | None, str | None, float, float], Any] = {}
 _SEMAPHORE_CACHE: dict[tuple[str, str, int], threading.Semaphore] = {}
 _DIMS_UNSUPPORTED: set[tuple[str, str]] = set()
+_ACTUAL_DIMS: dict[tuple[str, str], int] = {}
 
 
 def build_httpx_timeout(total_sec: float, connect_sec: float = 10.0) -> Any:
@@ -108,6 +109,20 @@ def mark_dims_unsupported(base_url: str | None, model_name: str) -> None:
         _DIMS_UNSUPPORTED.add((_normalize_base_url(base_url), model_name))
 
 
+def record_actual_dims(base_url: str | None, model_name: str, dims: int) -> None:
+    """Remember observed vector dimensions for (normalized_base_url, model)."""
+    if dims <= 0:
+        return
+    with _CACHE_LOCK:
+        _ACTUAL_DIMS[(_normalize_base_url(base_url), model_name)] = int(dims)
+
+
+def get_actual_dims(base_url: str | None, model_name: str) -> int | None:
+    """Return cached observed vector dimensions for (normalized_base_url, model), if any."""
+    with _CACHE_LOCK:
+        return _ACTUAL_DIMS.get((_normalize_base_url(base_url), model_name))
+
+
 def clear_provider_caches() -> None:
     """Close cached clients and clear client, semaphore, and dims caches."""
     with _CACHE_LOCK:
@@ -115,6 +130,7 @@ def clear_provider_caches() -> None:
         _CLIENT_CACHE.clear()
         _SEMAPHORE_CACHE.clear()
         _DIMS_UNSUPPORTED.clear()
+        _ACTUAL_DIMS.clear()
     for client in clients:
         close_fn = getattr(client, "close", None)
         if callable(close_fn):

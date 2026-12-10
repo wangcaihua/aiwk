@@ -37,6 +37,7 @@ video-renderer/out/
 .aiwiki/
 wiki_out/
 wiki-llm-infra/
+doc-fetch-resources/
 site/
 *.db
 *.db-wal

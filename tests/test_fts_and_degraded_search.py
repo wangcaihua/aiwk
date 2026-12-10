@@ -216,11 +216,11 @@ def test_fts_body_only_terms_snippets_and_special_chars(temp_vault: Path) -> Non
             assert res["results"], f"Expected FTS hit for {term}"
             top = res["results"][0]
             assert top["path"] == "guides/triton.md"
-            assert top["next_step"] == "aiwiki outline guides/triton.md"
+            assert top["next_step"] == "aiwk outline guides/triton.md --json"
             assert top["matched_sections"]
             sec0 = top["matched_sections"][0]
             assert sec0["section"] == "Memory Layout"
-            assert sec0["read_cmd"] == 'aiwiki read guides/triton.md --section "Memory Layout"'
+            assert sec0["read_cmd"] == 'aiwk read guides/triton.md --section "Memory Layout" --json'
             assert sec0["score"] > 0
             assert "…" in sec0["snippet"]
 

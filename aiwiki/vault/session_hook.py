@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 from typing import Any, Callable
 
+from aiwiki.errors import VaultNotInitializedError
 from aiwiki.fs_utils import atomic_write_text, file_lock, iter_indexable_docs, load_json_dict
 from aiwiki.parsing import parse_str_list
 from aiwiki.storage import DocCatalogItem, IndexStore
@@ -94,10 +97,28 @@ def _select_diverse_recent_titles(
     return selected
 
 
+def resolve_aiwiki_cli_prefix() -> str:
+    """Return an `aiwk` command prefix that works from any working directory."""
+    if shutil.which("aiwk") is not None:
+        return "aiwk"
+    sibling = Path(sys.executable).with_name("aiwk")
+    if (
+        sibling.is_file()
+        and os.access(sibling, os.X_OK)
+        and shlex.quote(str(sibling)) == str(sibling)
+    ):
+        return str(sibling)
+    return f"{shlex.quote(sys.executable)} -m aiwiki"
+
+
 def build_session_start_context(vault_root: Path | str) -> str:
     """Build a compact (~150-300 token) SessionStart system prompt from SQLite L1 metadata."""
     vault = Path(vault_root).expanduser().resolve()
+    if not vault.is_dir():
+        raise VaultNotInitializedError(f"Vault directory not found: {vault}")
     vault_q = shlex.quote(str(vault))
+    cli_cmd = resolve_aiwiki_cli_prefix()
+    docs_initialized = (vault / "docs").is_dir()
 
     docs: list[DocCatalogItem] = []
     try:
@@ -121,8 +142,9 @@ def build_session_start_context(vault_root: Path | str) -> str:
     sample_titles = _select_diverse_recent_titles(docs, limit=MAX_RADAR_TITLES)
     unindexed_hint = f" | 未索引: {unindexed_count} 篇" if unindexed_count > 0 else ""
 
+    status_label = "已挂载" if docs_initialized else "未初始化"
     lines: list[str] = [
-        f"[AIWiki 本地个人知识库已挂载 | 路径: {vault} | 已索引文档: {len(docs)} 篇{unindexed_hint}]",
+        f"[AIWiki 本地个人知识库{status_label} | 路径: {vault} | 已索引文档: {len(docs)} 篇{unindexed_hint}]",
     ]
     if docs:
         dir_summary = ", ".join(
@@ -137,16 +159,21 @@ def build_session_start_context(vault_root: Path | str) -> str:
             preview_titles = "、".join(f"《{t}》" for t in sample_titles)
             more = f" 等共 {len(docs)} 篇" if len(docs) > len(sample_titles) else ""
             lines.append(f"- 部分馆藏标题: {preview_titles}{more}")
+    elif not docs_initialized:
+        lines.append(
+            f"- 当前摘要索引为空（未检测到 docs/ 目录，请先运行 `{cli_cmd} init -o {vault_q} --json` 初始化知识库）。"
+        )
     else:
-        lines.append("- 当前摘要索引为空（若有新增 Markdown 文档，可运行 `aiwiki index` 建立索引）。")
+        lines.append(f"- 当前摘要索引为空（若有新增 Markdown 文档，可运行 `{cli_cmd} index -o {vault_q} --json` 建立索引）。")
 
     lines.extend([
         "",
         "当用户问题涉及上述知识领域、过往技术笔记，或要求查阅/导入/导出知识库时，请主动使用以下【三级渐进式披露】命令按需加载上下文（切勿一次性盲读大量原始长文）：",
-        f"1. [一级 L1 · 定位文档] 混合检索全文摘要：`aiwiki search \"<关键词或问题>\" -o {vault_q}`（或浏览全局目录：`aiwiki catalog --markdown -o {vault_q}`）",
-        f"2. [二级 L2 · 查看骨架] 查看目标文档完整标题树、H3 小节摘要及行号/字数预算：`aiwiki outline <文档相对路径> -o {vault_q}`",
-        f"3. [三级 L3 · 精读原文] 仅按唯一章节路径或行号读取所需原文：`aiwiki read <文档相对路径> --section \"<H2 > H3>\" -o {vault_q}`",
-        f"（写入/修改笔记使用 `aiwiki write <相对路径> -o {vault_q}`；导入 PDF/飞书/网页或导出飞书时请激活对应 `aiwiki-*` Skill。）",
+        f"1. [一级 L1 · 定位文档] 混合检索全文摘要：`{cli_cmd} search \"<关键词或问题>\" -o {vault_q} --json`（或浏览全局目录：`{cli_cmd} catalog -o {vault_q} --json`）",
+        f"2. [二级 L2 · 查看骨架] 查看目标文档完整标题树、H3 小节摘要及行号/字数预算：`{cli_cmd} outline <文档相对路径> -o {vault_q} --json`",
+        f"3. [三级 L3 · 精读原文] 仅按唯一章节路径或行号读取所需原文：`{cli_cmd} read <文档相对路径> --section \"<H2 > H3>\" -o {vault_q} --json`",
+        f"（写入/修改笔记使用 `{cli_cmd} write <相对路径> -o {vault_q} --json`；导入 PDF/飞书/网页或导出飞书时请激活对应 `aiwiki-*` Skill。）",
+        f"（若执行 `{cli_cmd}` 因沙箱或权限受限失败，请向用户申请审批后重试，切勿静默跳过知识库查阅。）",
     ])
     return "\n".join(lines)
 
@@ -194,6 +221,11 @@ def _read_config_strict_or_empty(cfg_path: Path) -> tuple[dict[str, Any], str | 
     return load_json_dict(cfg_path, strict=True), raw_text
 
 
+def _is_session_start_entry(entry: Any) -> bool:
+    serialized = json.dumps(entry, ensure_ascii=False)
+    return "aiwiki session-start" in serialized or "aiwk session-start" in serialized
+
+
 def _merge_hook_entry(data: dict[str, Any], kind: str, cmd: str) -> None:
     if kind == "agy":
         data[HOOK_KEY_NAME] = {
@@ -212,7 +244,7 @@ def _merge_hook_entry(data: dict[str, Any], kind: str, cmd: str) -> None:
     filtered = [
         entry
         for entry in existing_list
-        if "aiwiki session-start" not in json.dumps(entry, ensure_ascii=False)
+        if not _is_session_start_entry(entry)
     ]
     filtered.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
     hooks_root["SessionStart"] = filtered
@@ -227,6 +259,8 @@ def install_agent_session_hook(
 ) -> dict[str, Any]:
     """Idempotently install the AIWiki `SessionStart` hook into Antigravity or Claude Code config."""
     vault = Path(vault_root).expanduser().resolve()
+    if not (vault / "docs").is_dir():
+        raise VaultNotInitializedError(f"{vault}/docs 不存在，请先运行 aiwk init。")
     kind, cfg_path = _resolve_hook_target(
         target, workspace_dir=workspace_dir, home_dir=home_dir
     )
@@ -264,7 +298,7 @@ def _strip_hook_entry(data: dict[str, Any], kind: str) -> bool:
     filtered = [
         entry
         for entry in orig
-        if "aiwiki session-start" not in json.dumps(entry, ensure_ascii=False)
+        if not _is_session_start_entry(entry)
     ]
     if len(filtered) == len(orig):
         return False

@@ -70,7 +70,7 @@ def _run_aiwiki(
     )
     if check and proc.returncode != 0:
         raise AssertionError(
-            f"aiwiki {' '.join(args)} failed (exit={proc.returncode}):\n"
+            f"aiwk {' '.join(args)} failed (exit={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     return proc
@@ -750,9 +750,9 @@ def test_e2e_5_agent_session_start_hook_lifecycle(tmp_path: Path) -> None:
     assert "2 篇" in ctx
     assert "attention" in ctx
     assert "triton" in ctx
-    assert "aiwiki search" in ctx
-    assert "aiwiki outline" in ctx
-    assert "aiwiki read" in ctx
+    assert "aiwk search" in ctx or "-m aiwiki search" in ctx
+    assert "aiwk outline" in ctx or "-m aiwiki outline" in ctx
+    assert "aiwk read" in ctx or "-m aiwiki read" in ctx
 
     uninstall_res = _parse_json_stdout(
         _run_aiwiki(

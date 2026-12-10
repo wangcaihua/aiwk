@@ -16,6 +16,7 @@ IMAGE_LAYOUT_SNIPPET_ID = "image-layout"
 AIWIKI_DIR_NAME = ".aiwiki"
 
 DEFAULT_GITIGNORE_RULES: tuple[str, ...] = (
+    ".aiwiki/.env",
     ".aiwiki/index.db*",
     ".aiwiki/index.lock",
     ".aiwiki/locks/",

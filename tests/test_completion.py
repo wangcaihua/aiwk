@@ -209,8 +209,8 @@ def test_typer_bash_and_zsh_complete_all_commands(
     monkeypatch.setenv("AIWIKI_VAULT", str(vault))
 
     cli = typer.main.get_command(app)
-    bc = BashComplete(cli, {}, "aiwiki", "_AIWIKI_COMPLETE")
-    zc = ZshComplete(cli, {}, "aiwiki", "_AIWIKI_COMPLETE")
+    bc = BashComplete(cli, {}, "aiwk", "_AIWK_COMPLETE")
+    zc = ZshComplete(cli, {}, "aiwk", "_AIWK_COMPLETE")
 
     # Top-level and nested subcommands
     top_cmds = [c.value for c in bc.get_completions([], "")]
@@ -265,7 +265,7 @@ def test_typer_bash_and_zsh_complete_all_commands(
     assert [c.value for c in bc.get_completions(["session-start", "-f"], "")] == ["agy", "claude", "plain"]
 
     # ZshComplete integration
-    monkeypatch.setenv("_TYPER_COMPLETE_ARGS", "aiwiki outline papers/")
+    monkeypatch.setenv("_TYPER_COMPLETE_ARGS", "aiwk outline papers/")
     zsh_out = zc.complete()
     assert '"papers/sub/"' in zsh_out and '"papers/flash.md"' in zsh_out
 
@@ -301,13 +301,13 @@ def test_shell_scripts_cli_parity_and_syntax(tmp_path: Path) -> None:
             assert opt in BASH_COMPLETION_SCRIPT, f"Missing {opt!r} ({full_cmd}) in Bash script"
             assert opt in ZSH_COMPLETION_SCRIPT, f"Missing {opt!r} ({full_cmd}) in Zsh script"
 
-    bash_script = tmp_path / "aiwiki.bash"
+    bash_script = tmp_path / "aiwk.bash"
     bash_script.write_text(BASH_COMPLETION_SCRIPT + "\n", encoding="utf-8")
     bash_syn = subprocess.run(["/bin/bash", "-n", str(bash_script)], capture_output=True, text=True)
     assert bash_syn.returncode == 0, bash_syn.stderr
 
     if Path("/bin/zsh").exists():
-        zsh_script = tmp_path / "_aiwiki"
+        zsh_script = tmp_path / "_aiwk"
         zsh_script.write_text(ZSH_COMPLETION_SCRIPT + "\n", encoding="utf-8")
         zsh_syn = subprocess.run(["/bin/zsh", "-n", str(zsh_script)], capture_output=True, text=True)
         assert zsh_syn.returncode == 0, zsh_syn.stderr
@@ -325,7 +325,7 @@ def test_real_bash_completion_script_behavior_and_speed(tmp_path: Path) -> None:
     (auto_vault / "docs" / "auto" / "note.md").write_text("# Auto\n", encoding="utf-8")
     auto_subdir = auto_vault / "docs" / "auto"
 
-    script_file = tmp_path / "aiwiki.bash"
+    script_file = tmp_path / "aiwk.bash"
     script_file.write_text(BASH_COMPLETION_SCRIPT + "\n", encoding="utf-8")
 
     bash_probe = f"""
@@ -337,7 +337,7 @@ run_comp() {{
     shift 2
     COMP_WORDS=("$@")
     COMP_CWORD="$cword"
-    _aiwiki_completion aiwiki
+    _aiwk_completion aiwk
     printf '=== %s ===\\n' "$label"
     local item
     if (( ${{#COMPREPLY[@]}} )); then
@@ -347,38 +347,38 @@ run_comp() {{
     fi
 }}
 
-run_comp SUBCMD 1 aiwiki out
-run_comp HOOKS_SUB 2 aiwiki hooks in
-run_comp COMP_SUB 2 aiwiki completion ""
-run_comp MEDIA_SUB 2 aiwiki media ""
-run_comp ROOT_FLAGS 1 aiwiki --
-run_comp OUTLINE_ROOT 2 aiwiki outline ""
-run_comp OUTLINE_DIR 2 aiwiki outline pa
-run_comp OUTLINE_INDIR 2 aiwiki outline papers/
-run_comp OUTLINE_SUB 2 aiwiki outline papers/sub/
-run_comp OUTLINE_DOCS 2 aiwiki outline docs/pa
-run_comp OUTLINE_DOT 2 aiwiki outline ./pa
-run_comp OUTLINE_OTHER_V 4 aiwiki outline -o "{other_vault}" ""
-run_comp OUTLINE_FLAGS 3 aiwiki outline --auto-index --
-run_comp OUTLINE_TRAV 2 aiwiki outline ../
-run_comp OUTLINE_OBS 2 aiwiki outline .obsidian/
-run_comp OUTLINE_ATT 2 aiwiki outline attachments/
-run_comp READ_SEC 4 aiwiki read papers/flash.md -s ""
-run_comp READ_FENCED 4 aiwiki read notes/fenced.md -s ""
-run_comp WRITE_DIR_ARG 4 aiwiki write -d papers ""
-run_comp WRITE_SLUG 3 aiwiki write -s papers/fl
-run_comp WRITE_DIR_OPT 3 aiwiki write -d ""
-run_comp INDEX_PATH 3 aiwiki index -p papers/fl
-run_comp INDEX_EQ_SPLIT 4 aiwiki index --path = pa
-run_comp INDEX_EQ_JOINED 2 aiwiki index --path=pa
-run_comp INDEX_REPEAT 5 aiwiki index -p papers/flash.md --path no
-run_comp CATALOG_PRE 3 aiwiki catalog -p ""
-run_comp SEARCH_MODE 3 aiwiki search -m ""
-run_comp SEARCH_PRE 3 aiwiki search -p pa
-run_comp MEDIA_BUCKET 5 aiwiki media put img.png -b ""
-run_comp HOOKS_TARGET 4 aiwiki hooks install-agent -t cl
-run_comp SESSION_FMT 3 aiwiki session-start -f ""
-run_comp COMP_SHELL 4 aiwiki completion install -s ""
+run_comp SUBCMD 1 aiwk out
+run_comp HOOKS_SUB 2 aiwk hooks in
+run_comp COMP_SUB 2 aiwk completion ""
+run_comp MEDIA_SUB 2 aiwk media ""
+run_comp ROOT_FLAGS 1 aiwk --
+run_comp OUTLINE_ROOT 2 aiwk outline ""
+run_comp OUTLINE_DIR 2 aiwk outline pa
+run_comp OUTLINE_INDIR 2 aiwk outline papers/
+run_comp OUTLINE_SUB 2 aiwk outline papers/sub/
+run_comp OUTLINE_DOCS 2 aiwk outline docs/pa
+run_comp OUTLINE_DOT 2 aiwk outline ./pa
+run_comp OUTLINE_OTHER_V 4 aiwk outline -o "{other_vault}" ""
+run_comp OUTLINE_FLAGS 3 aiwk outline --auto-index --
+run_comp OUTLINE_TRAV 2 aiwk outline ../
+run_comp OUTLINE_OBS 2 aiwk outline .obsidian/
+run_comp OUTLINE_ATT 2 aiwk outline attachments/
+run_comp READ_SEC 4 aiwk read papers/flash.md -s ""
+run_comp READ_FENCED 4 aiwk read notes/fenced.md -s ""
+run_comp WRITE_DIR_ARG 4 aiwk write -d papers ""
+run_comp WRITE_SLUG 3 aiwk write -s papers/fl
+run_comp WRITE_DIR_OPT 3 aiwk write -d ""
+run_comp INDEX_PATH 3 aiwk index -p papers/fl
+run_comp INDEX_EQ_SPLIT 4 aiwk index --path = pa
+run_comp INDEX_EQ_JOINED 2 aiwk index --path=pa
+run_comp INDEX_REPEAT 5 aiwk index -p papers/flash.md --path no
+run_comp CATALOG_PRE 3 aiwk catalog -p ""
+run_comp SEARCH_MODE 3 aiwk search -m ""
+run_comp SEARCH_PRE 3 aiwk search -p pa
+run_comp MEDIA_BUCKET 5 aiwk media put img.png -b ""
+run_comp HOOKS_TARGET 4 aiwk hooks install-agent -t cl
+run_comp SESSION_FMT 3 aiwk session-start -f ""
+run_comp COMP_SHELL 4 aiwk completion install -s ""
 """
     env = os.environ.copy()
     env["AIWIKI_VAULT"] = str(vault)
@@ -433,7 +433,7 @@ run_comp COMP_SHELL 4 aiwiki completion install -s ""
         [
             "/bin/bash",
             "-c",
-            f'source "{script_file}"; COMP_WORDS=(aiwiki outline ""); COMP_CWORD=2; _aiwiki_completion aiwiki; printf "%s\\n" "${{COMPREPLY[@]}}"',
+            f'source "{script_file}"; COMP_WORDS=(aiwk outline ""); COMP_CWORD=2; _aiwk_completion aiwk; printf "%s\\n" "${{COMPREPLY[@]}}"',
         ],
         cwd=str(auto_subdir),
         env=auto_env,
@@ -447,9 +447,9 @@ run_comp COMP_SHELL 4 aiwiki completion install -s ""
     speed_script = (
         f'source "{script_file}"\n'
         'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n'
-        '  COMP_WORDS=(aiwiki outline papers/)\n'
+        '  COMP_WORDS=(aiwk outline papers/)\n'
         '  COMP_CWORD=2\n'
-        '  _aiwiki_completion aiwiki\n'
+        '  _aiwk_completion aiwk\n'
         'done\n'
     )
     t0 = time.monotonic()
@@ -464,7 +464,7 @@ def test_real_zsh_completion_script_functions(tmp_path: Path) -> None:
         pytest.skip("/bin/zsh not available")
 
     vault = _seed_sample_vault(tmp_path / "v_zsh")
-    zsh_script = tmp_path / "_aiwiki"
+    zsh_script = tmp_path / "_aiwk"
     zsh_script.write_text(ZSH_COMPLETION_SCRIPT + "\n", encoding="utf-8")
 
     # Stub compdef/compadd/_describe/_files to verify pure-Zsh vault & section helpers directly
@@ -489,18 +489,18 @@ compadd() {{
     CAPTURED+=("$@")
   fi
 }}
-_aiwiki_zsh_resolve_vault_test() {{
+_aiwk_zsh_resolve_vault_test() {{
   local words CURRENT=3 REPLY=""
-  words=(aiwiki outline "")
-  _aiwiki_zsh_resolve_vault
+  words=(aiwk outline "")
+  _aiwk_zsh_resolve_vault
   print -r -- "VAULT=$REPLY"
 }}
-_aiwiki_zsh_resolve_vault_test
+_aiwk_zsh_resolve_vault_test
 CAPTURED=()
-_aiwiki_zsh_complete_vault_paths "papers/" 1 "" "" "{vault}"
+_aiwk_zsh_complete_vault_paths "papers/" 1 "" "" "{vault}"
 print -r -- "PATHS=${{(j:,:)CAPTURED}}"
 CAPTURED=()
-_aiwiki_zsh_complete_doc_sections "" "notes/fenced.md" "{vault}"
+_aiwk_zsh_complete_doc_sections "" "notes/fenced.md" "{vault}"
 print -r -- "SECTIONS=${{(j:,:)CAPTURED}}"
 """
     env = os.environ.copy()
@@ -513,7 +513,7 @@ print -r -- "SECTIONS=${{(j:,:)CAPTURED}}"
 
 
 # ---------------------------------------------------------------------------
-# 5. `aiwiki completion` CLI & installer tests
+# 5. `aiwk completion` CLI & installer tests
 # ---------------------------------------------------------------------------
 
 
@@ -524,11 +524,11 @@ def test_completion_cli_and_installer(tmp_path: Path, monkeypatch: pytest.Monkey
 
     r_bash = runner.invoke(app, ["completion", "bash"])
     assert r_bash.exit_code == 0
-    assert "_aiwiki_completion" in r_bash.output
+    assert "_aiwk_completion" in r_bash.output
 
     r_zsh = runner.invoke(app, ["completion", "zsh"])
     assert r_zsh.exit_code == 0
-    assert "#compdef aiwiki" in r_zsh.output
+    assert "#compdef aiwk" in r_zsh.output
 
     # Install bash (also tests rc file without trailing newline)
     bashrc = fake_home / ".bashrc"
@@ -536,8 +536,8 @@ def test_completion_cli_and_installer(tmp_path: Path, monkeypatch: pytest.Monkey
     r_inst_bash = runner.invoke(app, ["completion", "install", "--shell", "bash"])
     assert r_inst_bash.exit_code == 0
     assert "已安装 bash 自动补全脚本" in " ".join(r_inst_bash.output.split())
-    assert (fake_home / ".bash_completions" / "aiwiki.sh").is_file()
-    assert f'source "{fake_home / ".bash_completions" / "aiwiki.sh"}"' in bashrc.read_text(encoding="utf-8")
+    assert (fake_home / ".bash_completions" / "aiwk.sh").is_file()
+    assert f'source "{fake_home / ".bash_completions" / "aiwk.sh"}"' in bashrc.read_text(encoding="utf-8")
 
     # Idempotent reinstall reports rc_updated=False
     r_inst_bash_again = runner.invoke(app, ["completion", "install", "--shell", "bash", "--json"])
@@ -551,7 +551,7 @@ def test_completion_cli_and_installer(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("SHELL", "/bin/zsh")
     r_inst_zsh = runner.invoke(app, ["completion", "install", "--rc-file", str(custom_zshrc)])
     assert r_inst_zsh.exit_code == 0
-    assert (fake_home / ".zfunc" / "_aiwiki").is_file()
+    assert (fake_home / ".zfunc" / "_aiwk").is_file()
     assert "fpath+=~/.zfunc; autoload -Uz compinit; compinit" in custom_zshrc.read_text(encoding="utf-8")
 
     # Unsupported shell errors (normal & --json)

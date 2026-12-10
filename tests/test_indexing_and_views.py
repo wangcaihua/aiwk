@@ -594,7 +594,7 @@ def test_pipeline_failure_isolation_and_unreadable_file(
         assert store.get_doc("ok2.md") is not None
         assert store.get_doc("fail_doc.md") is None
 
-    # Sequential single-item failure inside _map_isolated (len(items) <= 1 or max_w <= 1)
+    # Sequential single-item failure inside map_isolated (len(items) <= 1 or max_w <= 1)
     res_seq_fail = index_vault(
         temp_vault, paths=["fail_doc.md"], workers=1, section_summarizer=flaky_sec_summarizer
     )

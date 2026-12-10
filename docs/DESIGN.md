@@ -39,14 +39,14 @@ flowchart TB
 
     subgraph L2_Auto["2. 生命周期自动化触发层 (零常驻守护进程)"]
         CRON["Agent 定时任务 (Scheduled Automation · Hourly)<br/>巡检 docs/ 未提交变更 → 生成语义化 git commit"]
-        SSTART["Agent SessionStart 钩子 (aiwiki session-start)<br/>毫秒级读取 SQLite → 注入馆藏雷达 + L1/L2/L3 命令"]
+        SSTART["Agent SessionStart 钩子 (aiwk session-start)<br/>毫秒级读取 SQLite → 注入馆藏雷达 + L1/L2/L3 命令"]
     end
 
-    subgraph L3_Core["3. 无状态渐进式披露引擎 (aiwiki CLI)"]
-        IDX["aiwiki index (Map-Reduce 多文档并行级联)<br/>SHA256 短路 → L3 Smart 防抖更 L2 → 级联合成 L1"]
-        CAT["一级 (L1): aiwiki catalog / aiwiki search<br/>全文摘要目录浏览 + 单文档向量余弦 & jieba BM25 混合检索"]
-        OUT["二级 (L2): aiwiki outline <path><br/>保留完整标题树 + H3/长H2 折叠摘要 + 行号/字数预算"]
-        READ["三级 (L3): aiwiki read <path> --section / --lines<br/>按 'H2 > H3' 唯一路径或行号区间按需读取原文"]
+    subgraph L3_Core["3. 无状态渐进式披露引擎 (aiwk CLI)"]
+        IDX["aiwk index (Map-Reduce 多文档并行级联)<br/>SHA256 短路 → L3 Smart 防抖更 L2 → 级联合成 L1"]
+        CAT["一级 (L1): aiwk catalog / aiwk search<br/>全文摘要目录浏览 + 单文档向量余弦 & jieba BM25 混合检索"]
+        OUT["二级 (L2): aiwk outline <path><br/>保留完整标题树 + H3/长H2 折叠摘要 + 行号/字数预算"]
+        READ["三级 (L3): aiwk read <path> --section / --lines<br/>按 'H2 > H3' 唯一路径或行号区间按需读取原文"]
         IO["写入与校验原语: write · media put · lint"]
     end
 
@@ -70,13 +70,13 @@ flowchart TB
 ## 3. 三级渐进式披露详细设计
 
 ### 3.1 一级（L1）：文档级全文摘要与轻量混合检索
-- **存储与查看**：所有文档的全文摘要、原文相对路径（`doc_path`）、顶层目录、字数规模与 `H2` 章节列表均保存在 SQLite `doc_index` 表中。人类与 Agent 可随时通过 `aiwiki catalog [--markdown] [--json] [-p <目录前缀>]` 查看，无需把大文件读入上下文。
-- **仅针对 L1 摘要的轻量混合检索（`aiwiki search`）**：
+- **存储与查看**：所有文档的全文摘要、原文相对路径（`doc_path`）、顶层目录、字数规模与 `H2` 章节列表均保存在 SQLite `doc_index` 表中。人类与 Agent 可随时通过 `aiwk catalog [--markdown] [--json] [-p <目录前缀>]` 查看，无需把大文件读入上下文。
+- **仅针对 L1 摘要的轻量混合检索（`aiwk search`）**：
   - **Dense 语义检索**：每篇文档仅编码 **1 条**紧凑文本（`标题 + 别名 + 标签 + H2章节列表 + L1全文摘要`），单位化后以 `float32` 紧凑二进制（`array('f')`）存入 `embedding_blob`；千篇文档仅数 MB，内存余弦点积耗时 `< 5ms`，彻底摆脱外部向量库。
   - **BM25 关键词检索**：使用 `jieba` 搜索引擎分词 + 停用词过滤，对标题/文件名/别名赋予 `2.5x` 权重、标签 `2.2x`、`H2` 标题 `1.5x`、全文摘要 `1.0x`，执行标准 Okapi BM25（`k1=1.5, b=0.75`）。
-  - **Hybrid 融合**：结合语义余弦分、饱和归一化 BM25 分与倒数排名融合（RRF），支持 `-m hybrid|semantic|keyword` 与 `-p <目录前缀>` 过滤，返回命中文档路径、规模、`H2` 概览、L1 摘要及下一步推荐命令 `aiwiki outline <path>`。
+  - **Hybrid 融合**：结合语义余弦分、饱和归一化 BM25 分与倒数排名融合（RRF），支持 `-m hybrid|semantic|keyword` 与 `-p <目录前缀>` 过滤，返回命中文档路径、规模、`H2` 概览、L1 摘要及下一步推荐命令 `aiwk outline <path>`。
 
-### 3.2 二级（L2）：文档完整骨架 + H3 折叠摘要（`aiwiki outline`）
+### 3.2 二级（L2）：文档完整骨架 + H3 折叠摘要（`aiwk outline`）
 实时解析磁盘最新 Markdown 标题树（严格识别 ```` ``` ```` 与 `~~~` 围栏代码块，跳过代码内的 `#` 注释），拼装 SQLite 缓存中的小节摘要：
 1. **折叠粒度与边界兜底**：
    - **保持标题结构完整**：完整输出 `H1` → `H2` → `H3` 骨架；若 `H3` 内还包含 `H4+` 子标题，自动附带一行提示 `> *(含子节: H4_a, H4_b)*`；
@@ -94,11 +94,11 @@ flowchart TB
      ```
    - LLM 可直观根据 `chars` 预算决定是只读某一个 `H3`、读整个 `H2`，还是直接读全文。
 
-### 3.3 三级（L3）：按需精准读取原文（`aiwiki read`）
+### 3.3 三级（L3）：按需精准读取原文（`aiwk read`）
 直接切片读取原始 `.md` 文件：
-- **按章节路径读取**：`aiwiki read <path> --section "Forward计算 > 内层计算"`（支持唯一短标题自动匹配；若传入重名短标题如 `--section "内层计算"`，自动拒绝盲猜并返回所有候选完整路径 `["Forward计算 > 内层计算", "Backward计算 > 内层计算"]`）；
-- **按行号区间读取**：`aiwiki read <path> --lines 66-164`（与 L2 标注的 1-based 文件行号严格对应）；
-- **全文读取**：`aiwiki read <path>`。
+- **按章节路径读取**：`aiwk read <path> --section "Forward计算 > 内层计算"`（支持唯一短标题自动匹配；若传入重名短标题如 `--section "内层计算"`，自动拒绝盲猜并返回所有候选完整路径 `["Forward计算 > 内层计算", "Backward计算 > 内层计算"]`）；
+- **按行号区间读取**：`aiwk read <path> --lines 66-164`（与 L2 标注的 1-based 文件行号严格对应）；
+- **全文读取**：`aiwk read <path>`。
 
 ---
 
@@ -139,7 +139,7 @@ CREATE TABLE section_summaries (
 );
 ```
 
-### 4.2 Map-Reduce 单文档并行级联与 Smart L2 完整判定流程（`aiwiki index`）
+### 4.2 Map-Reduce 单文档并行级联与 Smart L2 完整判定流程（`aiwk index`）
 
 由于每篇 `.md` 文档的 `L3 → L2 → L1` 完全独立，`index_vault` 先通过主线程 `file_sha256` 快速过滤未变文件，再通过 `ThreadPoolExecutor` **按文档并行执行**全本地、零额外 API 的 **Smart L2 双重防误报 + 防漏报流水线**，最后由主线程单事务批量写回 SQLite：
 
@@ -203,13 +203,13 @@ flowchart TD
   - 若用户在 Obsidian 中新增、编辑或删除了笔记/附件，Agent 自动阅读变更概览，生成清晰的语义化 Commit Message 并执行 `git add` + `git commit`（可选推送到远端备份）。
 
 ### 5.2 零侵入自动增量索引（Git `post-commit` / `post-merge` / `post-checkout`）
-- **机制**：`aiwiki init`（或 `aiwiki hooks install`）在 `.git/hooks/` 中幂等安装三枚钩子；
-- **职责**：每当手动提交或上述定时任务完成 `git commit`（以及 `git pull` / 切分支）且触及 `docs/**/*.md` 时，`post-commit` 自动执行 `aiwiki index -o <vault> --quiet`；
+- **机制**：`aiwk init`（或 `aiwk hooks install`）在 `.git/hooks/` 中幂等安装三枚钩子；
+- **职责**：每当手动提交或上述定时任务完成 `git commit`（以及 `git pull` / 切分支）且触及 `docs/**/*.md` 时，`post-commit` 自动执行 `aiwk index -o <vault> --quiet`；
 - **零污染特性**：由于输出仅写入被 `.gitignore` 忽略的 `.aiwiki/index.db`，钩子完全不需要反向修改工作区文件或追加二次 Commit，离线或 API 异常时仅告警放行（设 `AIWIKI_HOOK_STRICT=1` 可改为严格阻断）。
 
 ### 5.3 会话启动动态馆藏雷达（Agent `SessionStart` Hook）
 - **痛点**：仅靠 `SKILL.md` 的静态描述时，LLM 不知道知识库路径，也不知道库内有哪些领域笔记，跨工程提问时往往想不到去查知识库。
-- **机制**：通过 `aiwiki hooks install-agent -o <vault> --target agy-global`（或 `claude-global`）挂载 `SessionStart` 钩子，每次新会话启动时运行 `aiwiki session-start`：
+- **机制**：通过 `aiwk hooks install-agent -o <vault> --target agy-global`（或 `claude-global`）挂载 `SessionStart` 钩子，每次新会话启动时运行 `aiwk session-start`：
   - 直接查 SQLite（`< 10ms`、零网络），生成一段严格控制在 **~200 tokens 内**的系统提示；
   - 动态包含：**知识库路径 + 文档总数 + 目录分布 + Top 高频 `tags` + 代表文档标题**（提供足够的“馆藏嗅觉”，上千篇文档也不膨胀），以及绑定了 `-o <vault>` 的 **L1 / L2 / L3 三步 CLI 调用指令**。
 
@@ -246,14 +246,14 @@ flowchart TD
 ### 6.2 CLI 核心命令契约
 | 层级 / 类别 | 命令 | 作用说明 |
 |---|---|---|
-| **L1 全局目录** | `aiwiki catalog [-p <dir>] [--markdown] [--json]` | 从 SQLite 查看全部文档的 L1 摘要、原文路径、字数与 H2 结构 |
-| **L1 混合检索** | `aiwiki search <query> [-m hybrid\|semantic\|keyword] [-p <dir>] [-k N] [--json]` | 仅对 L1 全文摘要做向量 + BM25 混合检索，定位目标文档路径 |
-| **L2 结构披露** | `aiwiki outline <path> [--auto-index] [--json]` | 输出文档完整标题骨架 + H3/长H2 摘要 + 各节唯一路径、行号与字数 |
-| **L3 原文精读** | `aiwiki read <path> [-s "H2 > H3"] [-l START-END] [--json]` | 按层级路径、行号区间或整篇读取原始 Markdown |
-| **并行增量索引** | `aiwiki index [-w 6] [--full] [-p <path>] [--dry-run] [--quiet] [--json]` | 按文档并行执行 `L3 → Smart L2 → L1` 级联更新并写入 SQLite |
-| **写入与媒体** | `aiwiki write <path> [-f <file> \| --content "..."] [--patch] [--no-index]`<br>`aiwiki media put <path-or-url> -b <bucket>` | 自由路径规范化写入（默认单篇联动 `index`；批量导入传 `--no-index`）、附件去重归档 |
-| **校验与初始化** | `aiwiki init [-o <vault>] [--no-hooks]`<br>`aiwiki lint [--fix-links]` / `aiwiki vault` | 初始化 Vault、检查/自动修复断链与缺失附件、唤起 Obsidian |
-| **生命周期钩子** | `aiwiki hooks <install\|uninstall\|status>`<br>`aiwiki hooks <install-agent\|uninstall-agent> [-t agy-global\|claude-global]`<br>`aiwiki session-start [-f agy\|claude\|plain]` | 管理 Git 自动索引钩子与 Agent `SessionStart` 动态馆藏雷达钩子 |
+| **L1 全局目录** | `aiwk catalog [-p <dir>] [--markdown] [--json]` | 从 SQLite 查看全部文档的 L1 摘要、原文路径、字数与 H2 结构 |
+| **L1 混合检索** | `aiwk search <query> [-m hybrid\|semantic\|keyword] [-p <dir>] [-k N] [--json]` | 仅对 L1 全文摘要做向量 + BM25 混合检索，定位目标文档路径 |
+| **L2 结构披露** | `aiwk outline <path> [--auto-index] [--json]` | 输出文档完整标题骨架 + H3/长H2 摘要 + 各节唯一路径、行号与字数 |
+| **L3 原文精读** | `aiwk read <path> [-s "H2 > H3"] [-l START-END] [--json]` | 按层级路径、行号区间或整篇读取原始 Markdown |
+| **并行增量索引** | `aiwk index [-w 6] [--full] [-p <path>] [--dry-run] [--quiet] [--json]` | 按文档并行执行 `L3 → Smart L2 → L1` 级联更新并写入 SQLite |
+| **写入与媒体** | `aiwk write <path> [-f <file> \| --content "..."] [--patch] [--no-index]`<br>`aiwk media put <path-or-url> -b <bucket>` | 自由路径规范化写入（默认单篇联动 `index`；批量导入传 `--no-index`）、附件去重归档 |
+| **校验与初始化** | `aiwk init [-o <vault>] [--no-hooks]`<br>`aiwk lint [--fix-links]` / `aiwk vault` | 初始化 Vault、检查/自动修复断链与缺失附件、唤起 Obsidian |
+| **生命周期钩子** | `aiwk hooks <install\|uninstall\|status>`<br>`aiwk hooks <install-agent\|uninstall-agent> [-t agy-global\|claude-global]`<br>`aiwk session-start [-f agy\|claude\|plain]` | 管理 Git 自动索引钩子与 Agent `SessionStart` 动态馆藏雷达钩子 |
 
 ---
 
@@ -261,6 +261,6 @@ flowchart TD
 
 - [x] **里程碑 1 — 核心瘦身与三级渐进式披露底座**：移除旧一致性引擎、Qdrant、Daemon、MCP 及 `zone/wiki` 预设分区；落地 SQLite 存储、`catalog / search / outline / read` 与 47 项自动化测试。
 - [x] **里程碑 2 — 并行级联防抖与双端钩子**：落地单文档并行 `L3 → Smart L2 → L1` 级联更新、零侵入 Git `post-commit` 钩子与 `SessionStart` 动态馆藏雷达钩子。
-- [ ] **下一步迭代 1 — 真实 Vault 迁移与摘要 Prompt 调优**：在真实知识库（如 `wiki-llm-infra` 或日常 Obsidian Vault）上跑通首次全量 `aiwiki index`，检验并微调 L2/L1 摘要密度、折叠字数阈值（`250 / 350` 字）与 `SessionStart` 雷达展示效果。
+- [ ] **下一步迭代 1 — 真实 Vault 迁移与摘要 Prompt 调优**：在真实知识库（如 `wiki-llm-infra` 或日常 Obsidian Vault）上跑通首次全量 `aiwk index`，检验并微调 L2/L1 摘要密度、折叠字数阈值（`250 / 350` 字）与 `SessionStart` 雷达展示效果。
 - [ ] **下一步迭代 2 — 落地每小时自动 Git Commit 定时任务**：确定目标 Vault 路径与具体触发时间点后，配置并测试运行 Agent Scheduled Automation（自动提交笔记变更 → 联动 `post-commit` 更新 SQLite 摘要库）。
 - [ ] **下一步迭代 3 — 按实际使用反馈微调体验**：例如检索权重调优、大文档子章节展开体验、导入/导出 Skills 实战打磨等。

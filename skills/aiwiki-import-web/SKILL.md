@@ -3,8 +3,8 @@ name: aiwiki-import-web
 description: >
   Clip, clean, distill, and import a web article, blog post, or documentation page URL
   into an AIWiki Obsidian Vault as compliant Markdown. Fetches main content, localizes
-  informative diagrams via aiwiki media put, normalizes structure and LaTeX math per
-  markdown-spec.md, writes via aiwiki write, and validates 0 errors with aiwiki lint.
+  informative diagrams via aiwk media put, normalizes structure and LaTeX math per
+  markdown-spec.md, writes via aiwk write, and validates 0 errors with aiwk lint.
   Use whenever the user asks to import, clip, save, or archive a web page or blog URL
   into AIWiki.
 ---
@@ -13,7 +13,7 @@ description: >
 
 Portable, runtime-agnostic skill for clipping, cleaning, distilling, and importing a web article, technical blog post, or documentation page into an AIWiki Obsidian Vault (e.g. `docs/web/` or `docs/sources/`).
 
-Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any web fetcher and core `aiwiki` CLI primitives.
+Works in any Agent runtime (Antigravity, Claude Code, Codex, Cursor, OpenCode) using any web fetcher and core `aiwk` CLI primitives.
 
 ## Bundled References
 
@@ -24,7 +24,7 @@ Always consult `references/markdown-spec.md` before writing if you are unsure ab
 ## Prerequisites
 
 - Any web fetcher / reader capable of extracting clean article HTML or Markdown from a URL.
-- AIWiki CLI (`aiwiki`) pointing at the target Vault.
+- AIWiki CLI (`aiwk`) pointing at the target Vault.
 
 ---
 
@@ -42,7 +42,7 @@ Fetch the target URL and strip non-article clutter (navigation bars, footers, ad
 For every informative diagram, architecture chart, benchmark plot, or screenshot (skip decorative icons, tracking pixels, and user avatars), localize and deduplicate it via:
 
 ```bash
-aiwiki media put <image-url-or-local-path> --bucket web-<slug> --json
+aiwk media put <image-url-or-local-path> --bucket web-<slug> --json
 ```
 
 - Replace remote image URLs with the returned relative attachment paths (e.g., `../attachments/web-<slug>/<hash>.png`).
@@ -58,7 +58,7 @@ aiwiki media put <image-url-or-local-path> --bucket web-<slug> --json
   - Keep external reference hyperlinks intact.
   - Check whether key concepts are already covered in the Vault:
     ```bash
-    aiwiki search "<term>" --json
+    aiwk search "<term>" --json
     ```
     Add standard relative Markdown links `[Related Doc](../papers/<slug>.md)` where helpful.
 
@@ -80,7 +80,7 @@ updated_at: <YYYY-MM-DD>
 Write through the standardized CLI primitive (auto-normalizes math, validates table syntax, and updates L1/L2 summaries + `docs/catalog.md`):
 
 ```bash
-aiwiki write web/web-<slug>.md --file <prepared.md> --json
+aiwk write web/web-<slug>.md --file <prepared.md> --json
 ```
 
 ### Step 5: Verify
@@ -88,7 +88,7 @@ aiwiki write web/web-<slug>.md --file <prepared.md> --json
 Run deterministic validation and confirm **0 errors**:
 
 ```bash
-aiwiki lint --json
+aiwk lint --json
 ```
 
-Verify all frontmatter fields, localized attachments, math/table syntax, and relative links pass validation. Fix any reported errors and re-run `aiwiki write` + `aiwiki lint --json` until passing.
+Verify all frontmatter fields, localized attachments, math/table syntax, and relative links pass validation. Fix any reported errors and re-run `aiwk write` + `aiwk lint --json` until passing.

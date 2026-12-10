@@ -15,7 +15,7 @@ from typing import Any
 from aiwiki.fs_utils import atomic_write_text, git_stdout, iter_indexable_docs
 from aiwiki.storage import IndexStore
 
-MANAGED_HOOKS: tuple[str, ...] = ("post-commit", "post-merge", "post-checkout")
+MANAGED_HOOKS: tuple[str, ...] = ("post-commit", "post-merge", "post-checkout", "post-rewrite")
 LEGACY_HOOKS: tuple[str, ...] = ("pre-commit",)
 MAX_DOCTOR_LOG_LINES = 10
 
@@ -74,19 +74,19 @@ def _run_index_lines(py_exe: str, vault_root: Path, hook_name: str, indent: str)
     log_file = vault_root / ".aiwiki" / "logs" / "index.log"
     log_file_q = shlex.quote(str(log_file))
     hook_q = shlex.quote(hook_name)
-    err_msg_q = shlex.quote(f"[aiwiki] ERROR: neither {py_exe} nor aiwiki CLI found")
+    err_msg_q = shlex.quote(f"[aiwk] ERROR: neither {py_exe} nor aiwk CLI found")
     warn_msg_q = shlex.quote(
-        f"[aiwiki] warning: {hook_name} incremental index failed (see {log_file}; set AIWIKI_HOOK_STRICT=1 to fail)."
+        f"[aiwk] warning: {hook_name} incremental index failed (see {log_file}; set AIWIKI_HOOK_STRICT=1 to fail)."
     )
 
     def _emit_exec(cmd_prefix: str, label: str) -> list[str]:
         return [
             f'{indent}  if [ "${{AIWIKI_HOOK_ASYNC:-1}}" != "0" ] && [ "${{AIWIKI_HOOK_STRICT:-0}}" != "1" ]; then',
             f'{indent}    printf \'[%s] [%s] async start ({label})\\n\' "$_aiwiki_ts" {hook_q} >> {log_file_q}',
-            f"{indent}    nohup {cmd_prefix} index -o {vault_q} --quiet >> {log_file_q} 2>&1 &",
+            f"{indent}    nohup {cmd_prefix} index -o {vault_q} --quiet </dev/null >> {log_file_q} 2>&1 &",
             f"{indent}  else",
             f'{indent}    printf \'[%s] [%s] sync start ({label})\\n\' "$_aiwiki_ts" {hook_q} >> {log_file_q}',
-            f"{indent}    if ! {cmd_prefix} index -o {vault_q} --quiet >> {log_file_q} 2>&1; then",
+            f"{indent}    if ! {cmd_prefix} index -o {vault_q} --quiet </dev/null >> {log_file_q} 2>&1; then",
             f"{indent}      echo {warn_msg_q} >&2",
             f'{indent}      printf \'[%s] [%s] ERROR: incremental index failed\\n\' "$_aiwiki_ts" {hook_q} >> {log_file_q}',
             f'{indent}      if [ "${{AIWIKI_HOOK_STRICT:-0}}" = "1" ]; then',
@@ -101,8 +101,8 @@ def _run_index_lines(py_exe: str, vault_root: Path, hook_name: str, indent: str)
         f'{indent}_aiwiki_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")',
         f"{indent}if [ -x {py_q} ]; then",
         *_emit_exec(f"{py_q} -m aiwiki", "python"),
-        f"{indent}elif command -v aiwiki >/dev/null 2>&1; then",
-        *_emit_exec("aiwiki", "aiwiki"),
+        f"{indent}elif command -v aiwk >/dev/null 2>&1; then",
+        *_emit_exec("aiwk", "aiwk"),
         f"{indent}else",
         f'{indent}  printf \'[%s] %s\\n\' "$_aiwiki_ts" {err_msg_q} >> {log_file_q}',
         f"{indent}  echo {err_msg_q} >&2",
@@ -126,7 +126,7 @@ def _build_hook_block(
 
     if hook_name == "post-commit":
         guard_lines = [
-            f'  _aiwiki_changed=$(git diff-tree --no-commit-id --name-only -r --root HEAD -- {docs_q} | grep -E \'\\.md$\' || true)',
+            f'  _aiwiki_changed=$(git -c core.quotePath=false diff-tree -m --no-commit-id --name-only -r --root HEAD -- {docs_q} | grep -E \'\\.md$\' || true)',
             '  if [ -n "$_aiwiki_changed" ]; then',
             *run_lines,
             "  fi",
@@ -135,7 +135,7 @@ def _build_hook_block(
     elif hook_name == "post-merge":
         guard_lines = [
             "  if git rev-parse --verify -q ORIG_HEAD >/dev/null 2>&1; then",
-            f'    _aiwiki_changed=$(git diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD -- {docs_q} | grep -E \'\\.md$\' || true)',
+            f'    _aiwiki_changed=$(git -c core.quotePath=false diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD -- {docs_q} | grep -E \'\\.md$\' || true)',
             "  else",
             '    _aiwiki_changed="1"',
             "  fi",
@@ -144,9 +144,27 @@ def _build_hook_block(
             "  fi",
         ]
         cond_open = 'if [ "${AIWIKI_SKIP_HOOKS:-0}" != "1" ]; then'
+    elif hook_name == "post-rewrite":
+        guard_lines = [
+            "  if git rev-parse --verify -q ORIG_HEAD >/dev/null 2>&1; then",
+            f'    _aiwiki_changed=$(git -c core.quotePath=false diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD -- {docs_q} | grep -E \'\\.md$\' || true)',
+            "  else",
+            '    _aiwiki_changed="1"',
+            "  fi",
+            '  if [ -n "$_aiwiki_changed" ]; then',
+            *run_lines,
+            "  fi",
+        ]
+        cond_open = 'if [ "${AIWIKI_SKIP_HOOKS:-0}" != "1" ] && [ "${1:-}" != "amend" ]; then'
     else:
         guard_lines = [
-            f'  _aiwiki_changed=$(git diff --name-only "$1" "$2" -- {docs_q} | grep -E \'\\.md$\' || true)',
+            '  if git rev-parse --verify -q "${1:-}^{commit}" >/dev/null 2>&1 && git rev-parse --verify -q "${2:-}^{commit}" >/dev/null 2>&1; then',
+            f'    _aiwiki_changed=$(git -c core.quotePath=false diff --name-only "$1" "$2" -- {docs_q} | grep -E \'\\.md$\' || true)',
+            '  elif git rev-parse --verify -q "${2:-}^{commit}" >/dev/null 2>&1; then',
+            f'    _aiwiki_changed=$(git -c core.quotePath=false ls-tree -r --name-only "$2" -- {docs_q} | grep -E \'\\.md$\' || true)',
+            "  else",
+            '    _aiwiki_changed="1"',
+            "  fi",
             '  if [ -n "$_aiwiki_changed" ]; then',
             *run_lines,
             "  fi",
@@ -205,31 +223,43 @@ def _remove_block_from_file(hook_path: Path, start_m: str, end_m: str) -> bool:
 
 
 def _ensure_git_info_exclude(common_dir: Path, git_top: Path, vault: Path) -> None:
-    """Keep `.aiwiki/logs/` untracked in local git exclude without mutating `.gitignore`."""
+    """Keep `.aiwiki/logs/` and `.aiwiki/.env` untracked in local git exclude without mutating `.gitignore`."""
     if not common_dir.is_dir():
         return
     try:
         vault_rel = vault.relative_to(git_top).as_posix()
     except ValueError:
         return
-    pattern = "/.aiwiki/logs/" if vault_rel in ("", ".") else f"/{vault_rel}/.aiwiki/logs/"
+    prefix_rel = "" if vault_rel in ("", ".") else f"/{vault_rel}"
+    patterns = (
+        f"{prefix_rel}/.aiwiki/logs/",
+        f"{prefix_rel}/.aiwiki/.env",
+    )
     exclude_path = common_dir / "info" / "exclude"
     try:
         existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
         lines = {ln.strip() for ln in existing.splitlines() if ln.strip()}
-        if pattern in lines:
+        missing = [pat for pat in patterns if pat not in lines]
+        if not missing:
             return
         prefix = existing
         if prefix and not prefix.endswith("\n"):
             prefix += "\n"
-        atomic_write_text(exclude_path, f"{prefix}{pattern}\n")
+        atomic_write_text(exclude_path, f"{prefix}" + "\n".join(missing) + "\n")
     except OSError:
         pass
 
 
 def install_hooks(vault_root: Path | str) -> dict[str, Any]:
-    """Install idempotent `post-commit`, `post-merge`, and `post-checkout` Git hooks for `vault_root`."""
-    vault = Path(vault_root).resolve()
+    """Install idempotent `post-commit`, `post-merge`, `post-checkout`, and `post-rewrite` Git hooks for `vault_root`."""
+    vault = Path(vault_root).expanduser().resolve()
+    if not (vault / "docs").is_dir():
+        return {
+            "installed": False,
+            "reason": "vault_not_initialized",
+            "vault_root": str(vault),
+            "hooks": [],
+        }
     ctx = _resolve_git_context(vault)
     if ctx is None:
         return {
@@ -276,7 +306,7 @@ def install_hooks(vault_root: Path | str) -> dict[str, Any]:
 
 def uninstall_hooks(vault_root: Path | str) -> dict[str, Any]:
     """Remove AIWiki-managed blocks from Git hooks."""
-    vault = Path(vault_root).resolve()
+    vault = Path(vault_root).expanduser().resolve()
     ctx = _resolve_git_context(vault)
     if ctx is None:
         return {"removed": [], "vault_root": str(vault), "reason": "not_a_git_repo"}
@@ -299,7 +329,7 @@ def uninstall_hooks(vault_root: Path | str) -> dict[str, Any]:
 
 def hooks_status(vault_root: Path | str) -> dict[str, Any]:
     """Check installation status of AIWiki Git hooks for `vault_root`."""
-    vault = Path(vault_root).resolve()
+    vault = Path(vault_root).expanduser().resolve()
     ctx = _resolve_git_context(vault)
     if ctx is None:
         return {
@@ -422,7 +452,7 @@ def diagnose_vault_hooks(vault_root: Path | str) -> dict[str, Any]:
                 "executable": _is_executable_file(py_path),
             }
 
-    aiwiki_cli = shutil.which("aiwiki")
+    aiwk_cli = shutil.which("aiwk")
     if not is_git_repo or not interp_details:
         interp_ok = False
         interp_detail = (
@@ -482,7 +512,7 @@ def diagnose_vault_hooks(vault_root: Path | str) -> dict[str, Any]:
         git_repo_detail = f"git repo ok, hooks_dir={hooks_dir_str}{hp_note}{warn_note}"
         missing_hooks = [h for h, ok in hooks_map.items() if not ok]
         hooks_detail = (
-            "all 3 hooks installed and executable"
+            f"all {len(MANAGED_HOOKS)} hooks installed and executable"
             if all_installed
             else f"missing or non-executable hooks: {', '.join(missing_hooks)}"
         )
@@ -525,7 +555,7 @@ def diagnose_vault_hooks(vault_root: Path | str) -> dict[str, Any]:
             "name": "hook_interpreter",
             "ok": interp_ok,
             "interpreters": interp_details,
-            "aiwiki_cli": aiwiki_cli,
+            "aiwk_cli": aiwk_cli,
             "detail": interp_detail,
         },
         {
@@ -560,7 +590,7 @@ def diagnose_vault_hooks(vault_root: Path | str) -> dict[str, Any]:
         "all_hooks_installed": all_installed,
         "interpreter_ok": interp_ok,
         "interpreters": interp_details,
-        "aiwiki_cli": aiwiki_cli,
+        "aiwk_cli": aiwk_cli,
         "log_path": str(log_file),
         "log_exists": log_exists,
         "log_tail": log_tail,

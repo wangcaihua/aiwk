@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Iterator
 
 from aiwiki.fs_utils import normalize_rel_path
 from aiwiki.storage.models import DocCatalogItem, DocRecord, SectionRecord
@@ -36,6 +37,20 @@ _SECTION_FTS_DDL = """CREATE VIRTUAL TABLE IF NOT EXISTS section_fts USING fts5(
     doc_path UNINDEXED, section_key UNINDEXED, heading_path, tokenized_text, tokenize='unicode61')"""
 
 _INDEX_META_DDL = "CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+
+_STAGED_SECTIONS_DDL = """CREATE TABLE IF NOT EXISTS staged_sections (
+    doc_path TEXT NOT NULL, section_key TEXT NOT NULL, summary_sig TEXT NOT NULL,
+    heading_path TEXT NOT NULL, level INTEGER NOT NULL,
+    anchor_norm_sha TEXT NOT NULL, anchor_norm_text TEXT NOT NULL,
+    char_count INTEGER NOT NULL, is_summarized INTEGER NOT NULL,
+    summary TEXT NOT NULL, raw_text TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL, PRIMARY KEY (doc_path, section_key))"""
+
+_STAGED_SECTION_INSERT_SQL = """INSERT INTO staged_sections (
+    doc_path, section_key, summary_sig, heading_path, level,
+    anchor_norm_sha, anchor_norm_text, char_count, is_summarized,
+    summary, raw_text, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 
 _DOC_UPSERT_SQL = """INSERT INTO doc_index (
     doc_path, top_dir, title, frontmatter_json, h2_titles_json, file_sha256,
@@ -146,11 +161,36 @@ def _decode_section(r: sqlite3.Row) -> SectionRecord:
     )
 
 
+def _decode_staged_section(r: sqlite3.Row) -> SectionRecord:
+    return SectionRecord(
+        section_key=str(r["section_key"]), heading_path=str(r["heading_path"]),
+        level=int(r["level"]), anchor_norm_sha=str(r["anchor_norm_sha"]),
+        anchor_norm_text=str(r["anchor_norm_text"]), char_count=int(r["char_count"]),
+        is_summarized=bool(r["is_summarized"]), summary=str(r["summary"]), updated_at=str(r["updated_at"]),
+        raw_text=str(r["raw_text"]), embedding_blob=None,
+    )
+
+
+def _has_staged_sections_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'staged_sections' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _ensure_staged_sections_table(conn: sqlite3.Connection) -> None:
+    conn.execute(_STAGED_SECTIONS_DDL)
+
+
 def _write_doc_in_tx(
     conn: sqlite3.Connection,
     doc: DocRecord,
     sections: list[SectionRecord],
     now: str,
+    *,
+    has_staged_table: bool | None = None,
 ) -> None:
     norm_path = normalize_rel_path(doc.doc_path)
     conn.execute(
@@ -167,6 +207,9 @@ def _write_doc_in_tx(
     )
     conn.execute("DELETE FROM section_summaries WHERE doc_path = ?", (norm_path,))
     conn.execute("DELETE FROM section_fts WHERE doc_path = ?", (norm_path,))
+    has_staged = _has_staged_sections_table(conn) if has_staged_table is None else has_staged_table
+    if has_staged:
+        conn.execute("DELETE FROM staged_sections WHERE doc_path = ?", (norm_path,))
     if sections:
         conn.executemany(
             _SECTION_INSERT_SQL,
@@ -201,6 +244,8 @@ class IndexStore:
         self.vault_root = Path(vault_root).resolve()
         self.db_path = self.vault_root / INDEX_DB_REL_PATH
         self._conn: sqlite3.Connection | None = None
+        self._has_staged_table: bool | None = None
+        self._in_tx_depth: int = 0
         if not create_if_missing and not self.db_path.is_file():
             return
         if create_if_missing:
@@ -220,6 +265,8 @@ class IndexStore:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+        self._has_staged_table = None
+        self._in_tx_depth = 0
 
     def __enter__(self) -> IndexStore:
         return self
@@ -237,6 +284,66 @@ class IndexStore:
         if self._conn is None:
             raise RuntimeError("IndexStore database does not exist (create_if_missing=False)")
         return self._conn
+
+    def _has_staged_sections_table(self) -> bool:
+        if self._conn is None:
+            return False
+        if self._has_staged_table is None:
+            self._has_staged_table = _has_staged_sections_table(self._conn)
+        return self._has_staged_table
+
+    def _ensure_staged_sections_table(self) -> None:
+        conn = self._require_conn()
+        _ensure_staged_sections_table(conn)
+        self._has_staged_table = True
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Reentrant transaction context manager using BEGIN/COMMIT/ROLLBACK or SAVEPOINT."""
+        conn = self._require_conn()
+        if self._in_tx_depth == 0:
+            conn.execute("BEGIN")
+            self._in_tx_depth = 1
+            try:
+                yield
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                finally:
+                    self._in_tx_depth = 0
+                    self._has_staged_table = None
+                raise
+            else:
+                try:
+                    conn.execute("COMMIT")
+                except BaseException:
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    self._in_tx_depth = 0
+        else:
+            sp_name = f"sp_{self._in_tx_depth}"
+            conn.execute(f"SAVEPOINT {sp_name}")
+            self._in_tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                finally:
+                    self._in_tx_depth -= 1
+                    self._has_staged_table = None
+                raise
+            else:
+                try:
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                finally:
+                    self._in_tx_depth -= 1
 
     def _migrate(self) -> None:
         conn = self._require_conn()
@@ -259,6 +366,7 @@ class IndexStore:
                 if "embedding_blob" not in sec_cols:
                     conn.execute("ALTER TABLE section_summaries ADD COLUMN embedding_blob BLOB")
                 conn.execute(_SECTION_FTS_DDL)
+                conn.execute(_STAGED_SECTIONS_DDL)
                 existing_secs = conn.execute(
                     "SELECT doc_path, section_key, heading_path, raw_text, summary FROM section_summaries"
                 ).fetchall()
@@ -287,11 +395,49 @@ class IndexStore:
         if not entries:
             return
         conn = self._require_conn()
-        with conn:
+        with self.transaction():
             conn.executemany(
                 "INSERT INTO index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [(str(k), str(v)) for k, v in entries.items()],
             )
+
+    def all_embeddings_match(self, embed_sig: str, expected_bytes: int) -> bool:
+        """Return True if DB is absent or all doc & section embeddings match `embed_sig` and `expected_bytes`."""
+        if self._conn is None:
+            return True
+        doc_mismatch = (
+            self._conn.execute(
+                "SELECT 1 FROM doc_index "
+                "WHERE embed_sig != ? OR (embedding_blob IS NOT NULL AND length(embedding_blob) != ?) "
+                "LIMIT 1",
+                (embed_sig, int(expected_bytes)),
+            ).fetchone()
+            is not None
+        )
+        if doc_mismatch:
+            return False
+        sec_mismatch = (
+            self._conn.execute(
+                "SELECT 1 FROM section_summaries "
+                "WHERE embedding_blob IS NULL OR length(embedding_blob) != ? "
+                "LIMIT 1",
+                (int(expected_bytes),),
+            ).fetchone()
+            is not None
+        )
+        return not sec_mismatch
+
+    def all_summaries_match(self, summary_sig: str) -> bool:
+        """Return True if DB is absent or every `doc_index` row matches `summary_sig`."""
+        if self._conn is None:
+            return True
+        return (
+            self._conn.execute(
+                "SELECT 1 FROM doc_index WHERE summary_sig != ? LIMIT 1",
+                (summary_sig,),
+            ).fetchone()
+            is None
+        )
 
     def get_doc(self, doc_path: str) -> DocRecord | None:
         if self._conn is None:
@@ -397,8 +543,9 @@ class IndexStore:
     def upsert_doc(self, doc: DocRecord, sections: list[SectionRecord]) -> None:
         conn = self._require_conn()
         now = _utc_now_iso()
-        with conn:
-            _write_doc_in_tx(conn, doc, sections, now)
+        has_staged = self._has_staged_sections_table()
+        with self.transaction():
+            _write_doc_in_tx(conn, doc, sections, now, has_staged_table=has_staged)
 
     def move_doc(
         self,
@@ -411,12 +558,15 @@ class IndexStore:
         norm_old = normalize_rel_path(old_doc_path)
         norm_new = normalize_rel_path(doc.doc_path)
         now = _utc_now_iso()
-        with conn:
+        has_staged = self._has_staged_sections_table()
+        with self.transaction():
             if norm_old and norm_old != norm_new:
                 conn.execute("DELETE FROM section_summaries WHERE doc_path = ?", (norm_old,))
                 conn.execute("DELETE FROM section_fts WHERE doc_path = ?", (norm_old,))
+                if has_staged:
+                    conn.execute("DELETE FROM staged_sections WHERE doc_path = ?", (norm_old,))
                 conn.execute("DELETE FROM doc_index WHERE doc_path = ?", (norm_old,))
-            _write_doc_in_tx(conn, doc, sections, now)
+            _write_doc_in_tx(conn, doc, sections, now, has_staged_table=has_staged)
 
     def update_embeddings_batch(
         self,
@@ -428,7 +578,7 @@ class IndexStore:
             return
         conn = self._require_conn()
         now = _utc_now_iso()
-        with conn:
+        with self.transaction():
             if embed_sig is not None:
                 conn.executemany(
                     "UPDATE doc_index SET embedding_blob = ?, embed_sig = ?, updated_at = ? WHERE doc_path = ?",
@@ -447,11 +597,171 @@ class IndexStore:
             return
         conn = self._require_conn()
         now = _utc_now_iso()
-        with conn:
+        with self.transaction():
             conn.executemany(
                 "UPDATE section_summaries SET embedding_blob = ?, updated_at = ? WHERE doc_path = ? AND section_key = ?",
                 [(blob, now, normalize_rel_path(p), sk) for p, sk, blob in updates],
             )
+
+    def update_embeddings_batch_guarded(
+        self,
+        updates: list[tuple[str, bytes | None, str, str]],
+        *,
+        embed_sig: str | None = None,
+    ) -> list[str]:
+        """CAS-guarded batch update of L1 doc embeddings; returns updated `doc_path`s."""
+        if not updates:
+            return []
+        conn = self._require_conn()
+        now = _utc_now_iso()
+        updated_paths: list[str] = []
+        with self.transaction():
+            for raw_path, blob, expected_sha, expected_summary in updates:
+                norm_path = normalize_rel_path(raw_path)
+                if not norm_path:
+                    continue
+                if embed_sig is not None:
+                    cur = conn.execute(
+                        "UPDATE doc_index SET embedding_blob = ?, embed_sig = ?, updated_at = ? "
+                        "WHERE doc_path = ? AND file_sha256 = ? AND doc_summary = ?",
+                        (blob, embed_sig, now, norm_path, expected_sha, expected_summary),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE doc_index SET embedding_blob = ?, updated_at = ? "
+                        "WHERE doc_path = ? AND file_sha256 = ? AND doc_summary = ?",
+                        (blob, now, norm_path, expected_sha, expected_summary),
+                    )
+                if cur.rowcount and cur.rowcount > 0:
+                    updated_paths.append(norm_path)
+        return updated_paths
+
+    def update_section_embeddings_batch_guarded(
+        self,
+        updates: list[tuple[str, str, bytes | None, str, str, str]],
+    ) -> int:
+        """CAS-guarded batch update of L2 section embeddings; returns updated row count."""
+        if not updates:
+            return 0
+        conn = self._require_conn()
+        now = _utc_now_iso()
+        updated_count = 0
+        with self.transaction():
+            for raw_path, section_key, blob, expected_anchor_sha, expected_summary, expected_file_sha in updates:
+                norm_path = normalize_rel_path(raw_path)
+                if not norm_path:
+                    continue
+                cur = conn.execute(
+                    "UPDATE section_summaries SET embedding_blob = ?, updated_at = ? "
+                    "WHERE doc_path = ? AND section_key = ? AND anchor_norm_sha = ? AND summary = ? "
+                    "AND EXISTS (SELECT 1 FROM doc_index "
+                    "WHERE doc_index.doc_path = section_summaries.doc_path AND doc_index.file_sha256 = ?)",
+                    (blob, now, norm_path, section_key, expected_anchor_sha, expected_summary, expected_file_sha),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    updated_count += cur.rowcount
+        return updated_count
+
+    def save_staged_sections(
+        self,
+        doc_path: str,
+        sections: list[SectionRecord],
+        *,
+        summary_sig: str,
+    ) -> None:
+        """Persist staged L2 summaries for a partially failed or interrupted doc."""
+        conn = self._require_conn()
+        norm_path = normalize_rel_path(doc_path)
+        if not norm_path:
+            return
+        now = _utc_now_iso()
+        with self.transaction():
+            self._ensure_staged_sections_table()
+            conn.execute("DELETE FROM staged_sections WHERE doc_path = ?", (norm_path,))
+            if sections:
+                conn.executemany(
+                    _STAGED_SECTION_INSERT_SQL,
+                    [
+                        (
+                            norm_path,
+                            s.section_key,
+                            summary_sig,
+                            s.heading_path,
+                            int(s.level),
+                            s.anchor_norm_sha,
+                            s.anchor_norm_text,
+                            int(s.char_count),
+                            1 if s.is_summarized else 0,
+                            s.summary,
+                            s.raw_text,
+                            s.updated_at or now,
+                        )
+                        for s in sections
+                    ],
+                )
+
+    def get_staged_sections(
+        self,
+        doc_paths: list[str],
+        *,
+        summary_sig: str,
+    ) -> dict[str, dict[str, SectionRecord]]:
+        """Retrieve staged L2 SectionRecords matching `summary_sig` for `doc_paths`."""
+        if self._conn is None or not doc_paths:
+            return {}
+        if not self._has_staged_sections_table():
+            return {}
+        normed = list(dict.fromkeys(p for p in (normalize_rel_path(x) for x in doc_paths if x) if p))
+        if not normed:
+            return {}
+        out: dict[str, dict[str, SectionRecord]] = {}
+        for i in range(0, len(normed), _BATCH_SIZE):
+            chunk = normed[i : i + _BATCH_SIZE]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT * FROM staged_sections WHERE summary_sig = ? AND doc_path IN ({ph})",
+                (summary_sig, *chunk),
+            ).fetchall()
+            for r in rows:
+                dp = str(r["doc_path"])
+                out.setdefault(dp, {})[str(r["section_key"])] = _decode_staged_section(r)
+        return out
+
+    def delete_staged_sections(self, doc_paths: list[str]) -> None:
+        """Delete staged L2 rows for `doc_paths` if `staged_sections` exists."""
+        if self._conn is None or not doc_paths:
+            return
+        if not self._has_staged_sections_table():
+            return
+        normed = list(dict.fromkeys(p for p in (normalize_rel_path(x) for x in doc_paths if x) if p))
+        if not normed:
+            return
+        with self.transaction():
+            for i in range(0, len(normed), _BATCH_SIZE):
+                chunk = normed[i : i + _BATCH_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                self._conn.execute(f"DELETE FROM staged_sections WHERE doc_path IN ({ph})", chunk)
+
+    def purge_orphan_staged_sections(self, live_doc_paths: set[str]) -> int:
+        """Delete `staged_sections` rows whose `doc_path` is not in `live_doc_paths`."""
+        if self._conn is None or not self._has_staged_sections_table():
+            return 0
+        norm_live = {normalize_rel_path(p) for p in live_doc_paths if p}
+        staged_paths = [
+            str(r[0])
+            for r in self._conn.execute("SELECT DISTINCT doc_path FROM staged_sections").fetchall()
+        ]
+        orphans = [p for p in staged_paths if p not in norm_live]
+        if not orphans:
+            return 0
+        deleted = 0
+        with self.transaction():
+            for i in range(0, len(orphans), _BATCH_SIZE):
+                chunk = orphans[i : i + _BATCH_SIZE]
+                ph = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(f"DELETE FROM staged_sections WHERE doc_path IN ({ph})", chunk)
+                deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        return deleted
 
     def list_doc_shas(self) -> dict[str, str]:
         """Return `{doc_path: file_sha256}` for all records currently in `doc_index`."""
@@ -464,17 +774,34 @@ class IndexStore:
         """Delete L2 and FTS rows whose `doc_path` is absent from `doc_index`."""
         if self._conn is None:
             return 0, 0
-        with self._conn:
-            cur_sec = self._conn.execute(
-                "DELETE FROM section_summaries WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
-            )
-            cur_fts = self._conn.execute(
-                "DELETE FROM section_fts WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
-            )
-        return (
-            cur_sec.rowcount if cur_sec.rowcount and cur_sec.rowcount > 0 else 0,
-            cur_fts.rowcount if cur_fts.rowcount and cur_fts.rowcount > 0 else 0,
+        has_sec = (
+            self._conn.execute(
+                "SELECT 1 FROM section_summaries WHERE doc_path NOT IN (SELECT doc_path FROM doc_index) LIMIT 1"
+            ).fetchone()
+            is not None
         )
+        has_fts = (
+            self._conn.execute(
+                "SELECT 1 FROM section_fts WHERE doc_path NOT IN (SELECT doc_path FROM doc_index) LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if not has_sec and not has_fts:
+            return 0, 0
+        sec_deleted = 0
+        fts_deleted = 0
+        with self.transaction():
+            if has_sec:
+                cur_sec = self._conn.execute(
+                    "DELETE FROM section_summaries WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
+                )
+                sec_deleted = cur_sec.rowcount if cur_sec.rowcount and cur_sec.rowcount > 0 else 0
+            if has_fts:
+                cur_fts = self._conn.execute(
+                    "DELETE FROM section_fts WHERE doc_path NOT IN (SELECT doc_path FROM doc_index)"
+                )
+                fts_deleted = cur_fts.rowcount if cur_fts.rowcount and cur_fts.rowcount > 0 else 0
+        return sec_deleted, fts_deleted
 
     def delete_docs(self, doc_paths: list[str]) -> int:
         if self._conn is None or not doc_paths:
@@ -483,12 +810,15 @@ class IndexStore:
         if not normed:
             return 0
         deleted = 0
-        with self._conn:
+        has_staged = self._has_staged_sections_table()
+        with self.transaction():
             for i in range(0, len(normed), _BATCH_SIZE):
                 chunk = normed[i : i + _BATCH_SIZE]
                 ph = ",".join("?" for _ in chunk)
                 self._conn.execute(f"DELETE FROM section_summaries WHERE doc_path IN ({ph})", chunk)
                 self._conn.execute(f"DELETE FROM section_fts WHERE doc_path IN ({ph})", chunk)
+                if has_staged:
+                    self._conn.execute(f"DELETE FROM staged_sections WHERE doc_path IN ({ph})", chunk)
                 cur = self._conn.execute(f"DELETE FROM doc_index WHERE doc_path IN ({ph})", chunk)
                 deleted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         return deleted

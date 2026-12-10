@@ -27,6 +27,7 @@ _EXPORTS: dict[str, str] = {
     "build_session_start_context": "aiwiki.vault.session_hook",
     "format_session_start_payload": "aiwiki.vault.session_hook",
     "install_agent_session_hook": "aiwiki.vault.session_hook",
+    "resolve_aiwiki_cli_prefix": "aiwiki.vault.session_hook",
     "uninstall_agent_session_hook": "aiwiki.vault.session_hook",
     "write_markdown": "aiwiki.vault.writer",
 }
@@ -49,6 +50,7 @@ __all__ = [
     "render_hooks_doctor",
     "render_hooks_status",
     "render_lint_output",
+    "resolve_aiwiki_cli_prefix",
     "run_lint",
     "scaffold",
     "uninstall_agent_session_hook",

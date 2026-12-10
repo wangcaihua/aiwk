@@ -568,7 +568,7 @@ def test_hybrid_search_modes_prefixes_and_edge_cases(
         assert paths_h[0] == "gpu/attention.md"
         assert "misc/cooking.md" not in paths_h  # bm25 == 0 and sem < threshold
         first = res_hybrid["results"][0]
-        assert first["next_step"] == "aiwiki outline gpu/attention.md"
+        assert first["next_step"] == "aiwk outline gpu/attention.md --json"
         assert "semantic_score" in first["score_details"]
         assert "bm25_score" in first["score_details"]
 

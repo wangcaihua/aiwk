@@ -7,11 +7,12 @@ from typing import Any
 
 import typer
 
-from aiwiki.cli.common import VaultOption, console, echo_json
+from aiwiki.cli.common import VaultOption, console, echo_json, fail_cli
 from aiwiki.cli.completion import complete_agent_target, complete_session_format
+from aiwiki.errors import VaultNotInitializedError
 
 hooks_app = typer.Typer(
-    help="管理 Git 自动触发钩子（post-commit / post-merge / post-checkout）及 Agent SessionStart 钩子。"
+    help="管理 Git 自动触发钩子（post-commit / post-merge / post-checkout / post-rewrite）及 Agent SessionStart 钩子。"
 )
 
 
@@ -39,6 +40,8 @@ def hooks_install_agent_cmd(
 
     try:
         res = install_agent_session_hook(output, target=target)
+    except VaultNotInitializedError as exc:
+        fail_cli(exc, json_out=json_out)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     if json_out:
@@ -84,7 +87,7 @@ def hooks_install_cmd(
     output: VaultOption,
     json_out: bool = typer.Option(False, "--json", help="输出结构化 JSON"),
 ) -> None:
-    """安装 Git post-commit / post-merge / post-checkout 自动索引钩子。"""
+    """安装 Git post-commit / post-merge / post-checkout / post-rewrite 自动索引钩子。"""
     from aiwiki.vault import install_hooks
 
     res = install_hooks(output)

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+import posixpath
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
 from aiwiki.fs_utils import make_slug, normalize_rel_path
+from aiwiki.parsing.frontmatter import split_frontmatter
+from aiwiki.vault.linter import run_lint
 from aiwiki.vault.writer import write_markdown
 from feishu_lib.lark_client import (
     extract_doc_token,
@@ -18,6 +22,14 @@ from feishu_lib.lark_client import (
     list_wiki_child_nodes,
     run_lark_json,
 )
+from feishu_lib.vault_sync import (
+    FeishuVaultEntry,
+    build_feishu_vault_index,
+    build_token_to_rel_path,
+    find_existing_feishu_doc,
+    rewrite_feishu_internal_links,
+)
+from feishu_lib.xml_converter import render_markdown_with_frontmatter
 
 _DOC_TYPES = frozenset({"docx", "doc", "wiki"})
 _WIKI_DOC_TYPES = frozenset({"docx", "doc"})
@@ -96,6 +108,8 @@ def discover_drive_folder_tree(
                     "slug": slug,
                     "target_dir": cur_dir,
                     "rel_path": f"{cur_dir}/{slug}.md",
+                    "doc_token": tok if itype in ("docx", "doc") else None,
+                    "wiki_token": tok if itype == "wiki" else None,
                 })
             else:
                 skipped.append({"token": tok, "name": name, "type": itype or "unknown"})
@@ -136,6 +150,8 @@ def discover_wiki_tree(
                 "slug": slug,
                 "target_dir": cur_dir,
                 "rel_path": f"{cur_dir}/{slug}.md",
+                "doc_token": obj_tok,
+                "wiki_token": node_tok or None,
             })
         elif obj_tok:
             skipped.append({"token": obj_tok, "name": title, "type": obj_type or "unknown"})
@@ -159,6 +175,16 @@ def discover_wiki_tree(
     return root_dir, docs, skipped
 
 
+def _read_entry_frontmatter(entry: FeishuVaultEntry | None) -> dict[str, Any]:
+    if entry is None:
+        return {}
+    try:
+        fm, _ = split_frontmatter(entry.abs_path.read_text(encoding="utf-8"))
+        return fm if isinstance(fm, dict) else {}
+    except OSError:
+        return {}
+
+
 def import_feishu_directory(
     url_or_token: str,
     *,
@@ -167,6 +193,7 @@ def import_feishu_directory(
     force_folder: bool = False,
     workers: int = 4,
     auto_index: bool = True,
+    force: bool = False,
     import_doc_fn: Callable[..., dict[str, Any]] | None = None,
     run_lark_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -190,10 +217,49 @@ def import_feishu_directory(
 
         import_doc_fn = import_feishu_doc
 
+    vault_index = build_feishu_vault_index(vault_path)
+    token_map = build_token_to_rel_path(vault_index)
+
+    existing_by_rel: dict[str, FeishuVaultEntry] = {}
+    for item in docs:
+        existing = find_existing_feishu_doc(
+            vault_index,
+            doc_token=item.get("doc_token"),
+            wiki_token=item.get("wiki_token"),
+            source_url=item["url_or_token"],
+        )
+        if existing is not None:
+            if target_dir is None:
+                existing_dir = posixpath.dirname(existing.rel_path)
+                item["rel_path"] = existing.rel_path
+                item["slug"] = existing.abs_path.stem
+                item["target_dir"] = "" if existing_dir == "." else existing_dir
+            existing_by_rel[item["rel_path"]] = existing
+        doc_tok = item.get("doc_token")
+        wiki_tok = item.get("wiki_token")
+        if doc_tok:
+            token_map[f"docx:{doc_tok}"] = item["rel_path"]
+            token_map[doc_tok] = item["rel_path"]
+        if wiki_tok:
+            token_map[f"wiki:{wiki_tok}"] = item["rel_path"]
+            token_map[wiki_tok] = item["rel_path"]
+        raw_ref = str(item.get("url_or_token") or "").strip()
+        if raw_ref and "://" not in raw_ref:
+            token_map.setdefault(raw_ref, item["rel_path"])
+
+    sig = inspect.signature(import_doc_fn)
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    accepted_params = set(sig.parameters.keys())
+
     imported: list[dict[str, Any]] = []
+    unchanged: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
 
     def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        existing = existing_by_rel.get(item["rel_path"])
+        existing_fm = _read_entry_frontmatter(existing)
         kwargs: dict[str, Any] = {
             "vault_root": vault_path,
             "slug": item["slug"],
@@ -202,15 +268,55 @@ def import_feishu_directory(
         }
         if run_lark_fn is not None:
             kwargs["run_lark_fn"] = run_lark_fn
+        optional_kwargs: dict[str, Any] = {
+            "force": force,
+            "wiki_token": item.get("wiki_token"),
+            "vault_index": vault_index,
+            "token_to_rel_path": token_map,
+            "preserve_frontmatter": existing_fm or None,
+        }
+        for key, val in optional_kwargs.items():
+            if accepts_kwargs or key in accepted_params:
+                kwargs[key] = val
+
         res = import_doc_fn(item["url_or_token"], **kwargs)
+        if (
+            res.get("status") == "skipped_unchanged"
+            and (vault_path / "docs" / item["rel_path"]).is_file()
+        ):
+            return {
+                "path": item["rel_path"],
+                "title": res.get("title") or item["title"],
+                "slug": item["slug"],
+                "doc_token": res.get("doc_token") or item.get("doc_token") or "",
+                "table_count": 0,
+                "status": "skipped_unchanged",
+                "skipped_unchanged": True,
+                "rewritten_links": 0,
+            }
+
         prepared_md = Path(res["prepared_md_path"]).read_text(encoding="utf-8")
-        write_markdown(vault_path, item["rel_path"], prepared_md, auto_index=False)
+        if existing_fm and not (accepts_kwargs or "preserve_frontmatter" in accepted_params):
+            prepared_md = render_markdown_with_frontmatter(
+                prepared_md,
+                feishu_wiki_token=item.get("wiki_token"),
+                preserve_frontmatter=existing_fm,
+            )
+        final_md, batch_rewritten = rewrite_feishu_internal_links(
+            prepared_md,
+            current_rel_path=item["rel_path"],
+            token_to_rel_path=token_map,
+        )
+        write_markdown(vault_path, item["rel_path"], final_md, auto_index=False)
         return {
             "path": item["rel_path"],
             "title": res.get("title") or item["title"],
             "slug": item["slug"],
             "doc_token": res.get("doc_token", ""),
             "table_count": res.get("table_count", 0),
+            "status": res.get("status", "imported"),
+            "skipped_unchanged": False,
+            "rewritten_links": max(int(res.get("rewritten_links", 0)), batch_rewritten),
         }
 
     if docs:
@@ -220,12 +326,19 @@ def import_feishu_directory(
             for fut in as_completed(fut_map):
                 rel_p = fut_map[fut]
                 try:
-                    imported.append(fut.result())
+                    res_item = fut.result()
+                    if res_item.get("skipped_unchanged"):
+                        unchanged.append(res_item)
+                    else:
+                        imported.append(res_item)
                 except Exception as exc:
                     failed.append({"path": rel_p, "error": str(exc)})
 
     imported.sort(key=lambda d: d["path"])
+    unchanged.sort(key=lambda d: d["path"])
     failed.sort(key=lambda d: d["path"])
+
+    lint_res = run_lint(vault_path, fix_links=True)
 
     indexed = False
     if auto_index and imported:
@@ -239,8 +352,12 @@ def import_feishu_directory(
         "root_dir": root_dir,
         "vault_dir_path": str(vault_dir_path),
         "imported_count": len(imported),
+        "skipped_unchanged_count": len(unchanged),
         "documents": imported,
+        "skipped_unchanged": unchanged,
         "skipped": skipped,
         "failed": failed,
         "indexed": indexed,
+        "rewritten_links_count": sum(int(d.get("rewritten_links", 0)) for d in imported),
+        "lint": {"ok": bool(lint_res.get("ok")), **(lint_res.get("summary") or {})},
     }

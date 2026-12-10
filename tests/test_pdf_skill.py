@@ -341,6 +341,14 @@ EXPECTED_SKILLS = (
 )
 
 REMOVED_CLI_COMMANDS = (
+    "aiwk import",
+    "aiwk export",
+    "aiwk parse-pdf",
+    "aiwk daemon",
+    "aiwk fuse",
+    "aiwk weave",
+    "aiwk sync",
+    "aiwk video",
     "aiwiki import",
     "aiwiki export",
     "aiwiki parse-pdf",
@@ -406,8 +414,14 @@ def test_all_skills_structure_frontmatter_and_symlinks() -> None:
 
 def test_skills_do_not_reference_removed_cli_commands() -> None:
     skills_root = REPO_ROOT / "skills"
+    stale_cli_re = re.compile(
+        r"\baiwiki\s+(?:catalog|search|outline|read|init|index|write|lint|vault|session-start|media|hooks|completion)\b"
+    )
     for skill_name in EXPECTED_SKILLS:
         skill_md = (skills_root / skill_name / "SKILL.md").read_text(encoding="utf-8")
+        assert stale_cli_re.search(skill_md) is None, (
+            f"{skill_name}/SKILL.md must use `aiwk`, not `aiwiki <subcommand>`"
+        )
         for removed_cmd in REMOVED_CLI_COMMANDS:
             pattern = r"\b" + re.escape(removed_cmd).replace(r"\ ", r"\s+") + r"\b"
             assert re.search(pattern, skill_md) is None, (

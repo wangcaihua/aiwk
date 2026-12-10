@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import runpy
+import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -17,7 +20,12 @@ from typer.testing import CliRunner
 
 from aiwiki.cli import app
 from aiwiki.cli.common import default_vault, fail_cli
-from aiwiki.errors import AmbiguousSectionError, EmbeddingMismatchError, InvalidDocPathError
+from aiwiki.errors import (
+    AmbiguousSectionError,
+    EmbeddingMismatchError,
+    InvalidDocPathError,
+    VaultNotInitializedError,
+)
 from aiwiki.fs_utils import git_stdout, run_git
 from aiwiki.vault import (
     MANAGED_HOOKS,
@@ -27,6 +35,7 @@ from aiwiki.vault import (
     install_agent_session_hook,
     install_hooks,
     put_media,
+    resolve_aiwiki_cli_prefix,
     run_lint,
     scaffold,
     uninstall_agent_session_hook,
@@ -66,7 +75,7 @@ def test_scaffold_repairs_corrupt_obsidian_and_partial_gitignore(tmp_path: Path)
 
     gitignore = (vault / ".gitignore").read_text(encoding="utf-8")
     expected_gitignore = (
-        ".DS_Store\n.aiwiki/index.db*\n.aiwiki/index.lock\n.aiwiki/locks/\n.aiwiki/tmp/\n"
+        ".DS_Store\n.aiwiki/.env\n.aiwiki/index.db*\n.aiwiki/index.lock\n.aiwiki/locks/\n.aiwiki/tmp/\n"
     )
     assert gitignore == expected_gitignore
 
@@ -89,7 +98,7 @@ def test_scaffold_repairs_corrupt_obsidian_and_partial_gitignore(tmp_path: Path)
     # Idempotent third scaffold when snippet is already enabled and gitignore already complete
     scaffold(vault)
     assert (vault / ".gitignore").read_text(encoding="utf-8") == (
-        ".DS_Store\n.aiwiki/index.db*\n.aiwiki/index.lock\n.aiwiki/locks/\n.aiwiki/tmp/\n"
+        ".DS_Store\n.aiwiki/.env\n.aiwiki/index.db*\n.aiwiki/index.lock\n.aiwiki/locks/\n.aiwiki/tmp/\n"
     )
 
 
@@ -539,10 +548,12 @@ def test_session_hook_context_and_payload_formats(
     ctx_uninit = build_session_start_context(uninit)
     assert "已索引文档: 0 篇" in ctx_uninit
     assert "当前摘要索引为空" in ctx_uninit
+    assert "init -o " in ctx_uninit and " --json" in ctx_uninit
 
     # Empty initialized vault
     ctx_empty = build_session_start_context(temp_vault)
     assert "当前摘要索引为空" in ctx_empty
+    assert "index -o " in ctx_empty and " --json" in ctx_empty
 
     # Single doc with no tags and empty title
     write_markdown(
@@ -578,6 +589,16 @@ def test_session_hook_context_and_payload_formats(
     assert "papers/ (13)" in ctx_many
     assert "覆盖主题标签:" in ctx_many
     assert "等共 15 篇" in ctx_many
+    for snippet in (
+        'search "<关键词或问题>" -o ',
+        "catalog -o ",
+        "outline <文档相对路径> -o ",
+        'read <文档相对路径> --section "<H2 > H3>" -o ',
+        "write <相对路径> -o ",
+    ):
+        assert snippet in ctx_many
+        assert re.search(re.escape(snippet) + r"[^\n`]*--json`", ctx_many)
+    assert "申请审批" in ctx_many
 
     # Corrupt DB resilience
     (temp_vault / ".aiwiki" / "index.db").write_bytes(b"not-a-sqlite-db")
@@ -1090,7 +1111,70 @@ def test_cli_hooks_session_start_vault_and_main(
     assert runner.invoke(app, ["vault", "-o", str(temp_vault)]).exit_code != 0
 
     # aiwiki/__main__.py coverage
-    monkeypatch.setattr(sys, "argv", ["aiwiki", "--help"])
+    monkeypatch.setattr(sys, "argv", ["aiwk", "--help"])
     with pytest.raises(SystemExit) as sys_exit:
         runpy.run_module("aiwiki", run_name="__main__")
     assert sys_exit.value.code == 0
+
+
+def test_session_hook_cli_prefix_and_uninitialized_vault_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. resolve_aiwiki_cli_prefix prefers PATH binary, then sibling executable, then python -m aiwiki
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/bin/aiwk")
+    assert resolve_aiwiki_cli_prefix() == "aiwk"
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    fake_bin = tmp_path / "venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_py = fake_bin / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    sibling_aiwk = fake_bin / "aiwk"
+    sibling_aiwk.write_text("#!/bin/sh\n", encoding="utf-8")
+    sibling_aiwk.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    assert resolve_aiwiki_cli_prefix() == str(sibling_aiwk)
+
+    sibling_aiwk.unlink()
+    assert resolve_aiwiki_cli_prefix() == f"{shlex.quote(str(fake_py))} -m aiwiki"
+    monkeypatch.undo()
+
+    # 2. Missing vault dir raises VaultNotInitializedError in build_session_start_context and fails open in CLI
+    missing_vault = tmp_path / "does_not_exist"
+    with pytest.raises(VaultNotInitializedError):
+        build_session_start_context(missing_vault)
+
+    r_ss_missing_agy = runner.invoke(
+        app, ["session-start", "-o", str(missing_vault), "--format", "agy"]
+    )
+    assert r_ss_missing_agy.exit_code == 0
+    assert r_ss_missing_agy.output.strip() == "{}"
+
+    r_ss_missing_plain = runner.invoke(
+        app, ["session-start", "-o", str(missing_vault), "--format", "plain"]
+    )
+    assert r_ss_missing_plain.exit_code == 0
+    assert r_ss_missing_plain.output == ""
+
+    # 3. install-agent rejects nonexistent or uninitialized vaults (API + CLI text/json)
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    uninit_vault = tmp_path / "uninit_vault"
+    uninit_vault.mkdir()
+
+    for bad_vault in (missing_vault, uninit_vault):
+        with pytest.raises(VaultNotInitializedError):
+            install_agent_session_hook(bad_vault, target="agy-global", home_dir=home_dir)
+
+        r_cli_text = runner.invoke(
+            app, ["hooks", "install-agent", "-o", str(bad_vault), "-t", "agy-global"]
+        )
+        assert r_cli_text.exit_code == 1
+        assert "不存在" in r_cli_text.output
+
+        r_cli_json = runner.invoke(
+            app, ["hooks", "install-agent", "-o", str(bad_vault), "-t", "agy-global", "--json"]
+        )
+        assert r_cli_json.exit_code == 1
+        assert json.loads(r_cli_json.output)["ok"] is False

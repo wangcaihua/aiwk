@@ -6,7 +6,7 @@ description: >
   AIWiki Obsidian Vault (defaulting to docs/papers/ or docs/sources/). Strips references
   and appendices deterministically to save context tokens, archives the original PDF and
   key figures locally, enforces the 4-section deep-reading structure (摘要 / 方法 / 实验 / 讨论)
-  and AIWiki Markdown spec, writes via aiwiki write, and validates 0 errors with aiwiki lint.
+  and AIWiki Markdown spec, writes via aiwk write, and validates 0 errors with aiwk lint.
   Use whenever the user asks to import, read, summarize, or distill a PDF paper, technical
   report, or arXiv link into AIWiki.
 ---
@@ -135,14 +135,14 @@ What this script does deterministically before you spend any LLM tokens:
 
 1. 将整理好的完整 Markdown 写入临时文件（例如 `<vault_root>/.aiwiki/tmp/paper-<semantic-slug>/note.md`），然后通过 CLI 写入 Vault（默认放在一级子目录如 `papers/` 或 `sources/` 下，使 `../attachments/` 相对路径直接生效；会自动增量更新 L1/L2 摘要与 `docs/catalog.md`）：
    ```bash
-   aiwiki write papers/paper-<semantic-slug>.md --file <prepared.md> --json
+   aiwk write papers/paper-<semantic-slug>.md --file <prepared.md> --json
    ```
 2. 执行确定性校验，确认 **0 Error**：
    ```bash
-   aiwiki lint --json
+   aiwk lint --json
    ```
-   若存在任何 lint 错误（断链、缺失附件、非法图片表格语法），立即修复并重新 `aiwiki write` + `aiwiki lint --json` 直至通过。
+   若存在任何 lint 错误（断链、缺失附件、非法图片表格语法），立即修复并重新 `aiwk write` + `aiwk lint --json` 直至通过。
 3. （可选）检索知识库已有文档（L1 摘要检索），按需用相对路径链接串联相关笔记：
    ```bash
-   aiwiki search "<论文主题或核心方法>" --json
+   aiwk search "<论文主题或核心方法>" --json
    ```

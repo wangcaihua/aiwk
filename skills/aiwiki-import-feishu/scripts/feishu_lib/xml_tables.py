@@ -11,11 +11,15 @@ from feishu_lib.code_blocks import (
     try_format_multiline_code_in_table,
 )
 from feishu_lib.xml_inline_and_lists import (
+    TOGGLE_TAGS,
+    collect_mixed_children_blocks,
     extract_latex_text,
     is_block_child_in_list,
     is_checkbox_done,
     render_inline,
     render_inline_child,
+    render_inline_leaf_tag,
+    split_toggle_header,
 )
 
 
@@ -181,6 +185,24 @@ def _render_table_container_block(child: ET.Element, img_map: dict[str, str]) ->
     return nested_rows
 
 
+def _render_table_toggle_element(
+    el: ET.Element, img_map: dict[str, str]
+) -> list[str]:
+    """Render `<toggle>` / `<details>` inside a GFM table cell on a single physical line."""
+    summary, header_child, explicit = split_toggle_header(el, img_map, in_table=True)
+    blocks = collect_mixed_children_blocks(
+        el,
+        img_map,
+        render_block_fn=render_table_block_element,
+        in_table=True,
+        skip_child=header_child,
+    )
+    if not blocks and not explicit:
+        return []
+    body_str = "<br>".join(b for b in blocks if b)
+    return [f"<details><summary>{summary}</summary>{body_str}</details>"]
+
+
 def render_table_block_element(child: ET.Element, img_map: dict[str, str]) -> list[str]:
     """Render any block element nested inside a GFM table cell."""
     tag = child.tag
@@ -193,13 +215,11 @@ def render_table_block_element(child: ET.Element, img_map: dict[str, str]) -> li
         return render_table_list_element(child, img_map, depth=0)
     if tag == "checkbox":
         return render_table_checkbox_element(child, img_map, depth=0)
-    if tag == "img":
-        tok = child.attrib.get("src") or child.attrib.get("token") or ""
-        alt = (child.attrib.get("alt") or "image").replace("\n", " ").strip()[:60]
-        return [f"![{alt}]({img_map.get(tok, tok)})"]
-    if tag == "whiteboard":
-        tok = child.attrib.get("token") or child.attrib.get("src") or ""
-        return [f"![白板]({img_map.get(tok, tok)})"]
+    if tag in TOGGLE_TAGS:
+        return _render_table_toggle_element(child, img_map)
+    leaf = render_inline_leaf_tag(child, img_map, in_table=True)
+    if leaf is not None:
+        return [leaf] if leaf else []
     if tag in ("callout", "blockquote", "grid", "table"):
         return _render_table_container_block(child, img_map)
     if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
